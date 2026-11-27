@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       wget ca-certificates && \
     wget -qO /tmp/litestream.tar.gz \
       https://github.com/benbjohnson/litestream/releases/download/v0.3.13/litestream-v0.3.13-linux-amd64.tar.gz && \
-    tar -xzf /tmp/litestream.tar.gz -C /usr/local/bin/ && \
+    echo "eb75a3de5cab03875cdae9f5f539e6aedadd66607003d9b1e7a9077948818ba0  /tmp/litestream.tar.gz" | sha256sum -c - &&     tar -xzf /tmp/litestream.tar.gz -C /usr/local/bin/ && \
     rm /tmp/litestream.tar.gz && \
     apt-get remove -y wget && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 

@@ -399,13 +399,20 @@ def delete_food_entry(entry_id: str, user_id: str) -> None:
 
 def upsert_push_subscription(
     sub_id: str, user_id: str, endpoint: str, keys: dict, created_at: str
-) -> None:
-    get_db().execute(
-        "INSERT OR REPLACE INTO push_subscriptions (id, user_id, endpoint, keys, created_at) "
-        "VALUES (?, ?, ?, ?, ?)",
+) -> bool:
+    """Insert or refresh a subscription. Returns False (and changes nothing) if
+    the row already belongs to a different user, so one user can't take over
+    another's endpoint."""
+    cur = get_db().execute(
+        "INSERT INTO push_subscriptions (id, user_id, endpoint, keys, created_at) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET endpoint=excluded.endpoint, "
+        "keys=excluded.keys, created_at=excluded.created_at "
+        "WHERE push_subscriptions.user_id = excluded.user_id",
         (sub_id, user_id, endpoint, json.dumps(keys), created_at),
     )
     get_db().commit()
+    return cur.rowcount > 0
 
 
 def delete_push_subscription(endpoint: str, user_id: str) -> None:

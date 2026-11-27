@@ -83,18 +83,27 @@ def test_correct_secret_passes_auth(client):
     assert resp.status_code != 401
 
 
-def test_no_internal_secret_allows_all(client):
+def test_empty_internal_secret_does_not_allow_all(client):
     original = m.INTERNAL_SECRET
     m.INTERNAL_SECRET = ""
     try:
-        with (
-            patch("backend.main.get_all_subscribed_users", return_value=[]),
-            patch("backend.main._compute_balance", return_value=_balance_stub),
-        ):
-            resp = client.post("/internal/nudge")
-        assert resp.status_code != 401
+        resp = client.post("/internal/nudge")
+        assert resp.status_code == 401
     finally:
         m.INTERNAL_SECRET = original
+
+
+def test_push_endpoint_allowlist():
+    ok = m._is_allowed_push_endpoint
+    assert ok("https://fcm.googleapis.com/fcm/send/abc")
+    assert ok("https://updates.push.services.mozilla.com/wpush/v2/abc")
+    assert ok("https://web.push.apple.com/abc")
+    assert not ok("http://fcm.googleapis.com/x")
+    assert not ok("https://169.254.169.254/latest")
+    assert not ok("https://fcm.googleapis.com.evil.example/x")
+    assert not ok("https://evil.example/.push.apple.com")
+    assert not ok("https://user@fcm.googleapis.com/x")
+    assert not ok("https://fcm.googleapis.com:8443/x")
 
 
 # ── health ────────────────────────────────────────────────────────────────────

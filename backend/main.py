@@ -35,7 +35,9 @@ from pywebpush import webpush, WebPushException
 import logging
 
 import hashlib
+import hmac
 import secrets
+from urllib.parse import urlsplit
 
 from db import (
     consume_upload_token,
@@ -129,6 +131,9 @@ ANTHROPIC_CLIENT = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
 VAPID_PRIVATE_KEY = os.environ["VAPID_PRIVATE_KEY"]
 VAPID_CLAIMS = {"sub": f"mailto:{os.environ.get('VAPID_EMAIL', 'you@example.com')}"}
 INTERNAL_SECRET = os.environ["INTERNAL_SECRET"]
+if not INTERNAL_SECRET:
+    # An empty secret would turn /internal/nudge into an unauthenticated endpoint.
+    raise RuntimeError("INTERNAL_SECRET must be set to a non-empty value")
 ADMIN_UID = os.environ.get("ADMIN_UID", "")
 _ALLOWED_EMAILS: set[str] = {
     e.strip().lower()
@@ -905,7 +910,33 @@ def claude_recommend(
     return json.loads(raw)
 
 
+# Hosts of the browser push services. A subscription endpoint is fetched
+# server-side by pywebpush, so anything else would be an SSRF vector.
+_PUSH_HOST_SUFFIXES = (
+    ".push.services.mozilla.com",
+    ".notify.windows.com",
+    ".push.apple.com",
+)
+_PUSH_HOSTS = {"fcm.googleapis.com", "web.push.apple.com"}
+
+
+def _is_allowed_push_endpoint(endpoint: str) -> bool:
+    try:
+        parsed = urlsplit(endpoint)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    if parsed.scheme != "https" or parsed.username or parsed.password:
+        return False
+    if parsed.port not in (None, 443):
+        return False
+    return host in _PUSH_HOSTS or host.endswith(_PUSH_HOST_SUFFIXES)
+
+
 def send_push(subscription: dict, title: str, body: str) -> bool:
+    if not _is_allowed_push_endpoint(str(subscription.get("endpoint", ""))):
+        logger.warning("Refusing push to non-allow-listed endpoint")
+        return False
     try:
         webpush(
             subscription_info=subscription,
@@ -1334,14 +1365,17 @@ class PushSubscription(BaseModel):
 
 @app.post("/push/subscribe")
 def push_subscribe(sub: PushSubscription, uid: str = Depends(current_user)):
+    if not _is_allowed_push_endpoint(sub.endpoint):
+        raise HTTPException(400, "Unsupported push endpoint")
     sub_id = str(uuid.uuid5(uuid.NAMESPACE_URL, sub.endpoint))
-    upsert_push_subscription(
+    if not upsert_push_subscription(
         sub_id,
         uid,
         sub.endpoint,
         sub.keys,
         datetime.now(timezone.utc).isoformat(),
-    )
+    ):
+        raise HTTPException(409, "Subscription belongs to another user")
     return {"ok": True}
 
 
@@ -1690,7 +1724,9 @@ def _format_weekly_digest(summary: dict[str, Any]) -> tuple[str, str]:
 @app.post("/internal/nudge")
 async def nudge(request: Request):
     secret = request.headers.get("X-Internal-Secret", "")
-    if INTERNAL_SECRET and secret != INTERNAL_SECRET:
+    if not INTERNAL_SECRET or not hmac.compare_digest(
+        secret.encode(), INTERNAL_SECRET.encode()
+    ):
         raise HTTPException(status_code=401)
 
     pushed_total = 0
