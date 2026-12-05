@@ -2532,7 +2532,7 @@ async def chat(req: ChatRequest, uid: str = Depends(current_user)):
             rounds += 1
             response = await run_in_threadpool(
                 lambda: ANTHROPIC_CLIENT.messages.create(
-                    model="claude-sonnet-4-5",
+                    model="claude-sonnet-5-5",
                     max_tokens=2048,
                     system=system,
                     tools=_GARMIN_TOOLS,
