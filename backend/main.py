@@ -137,6 +137,12 @@ _MODEL_TTL_S = 6 * 3600
 _model_cache: dict[str, tuple[float, str]] = {}
 
 
+def _first_text(msg) -> str:
+    """First text block of a reply. Newer models put a thinking block first,
+    so content[0] is not reliably text."""
+    return next((b.text for b in msg.content if hasattr(b, "text")), "")
+
+
 def latest_model(family: str) -> str:
     """Newest `claude-<family>-*` model the API offers.
 
@@ -660,7 +666,7 @@ def claude_parse_log(text: str) -> dict[str, Any]:
         ),
         messages=[{"role": "user", "content": text}],
     )
-    raw = msg.content[0].text.strip().replace("```json", "").replace("```", "").strip()
+    raw = _first_text(msg).strip().replace("```json", "").replace("```", "").strip()
     parsed = json.loads(raw)
     if isinstance(parsed, list):
         parsed = parsed[0] if parsed else {}
@@ -941,7 +947,7 @@ def claude_recommend(
             }
         ],
     )
-    raw = msg.content[0].text.strip()
+    raw = _first_text(msg).strip()
     raw = raw.replace("```json", "").replace("```", "").strip()
     return json.loads(raw)
 

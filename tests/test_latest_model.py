@@ -59,3 +59,9 @@ def test_env_override_wins(monkeypatch):
     monkeypatch.setenv("MODEL_SONNET", "claude-sonnet-pinned")
     monkeypatch.setattr(m, "ANTHROPIC_CLIENT", _client(("claude-sonnet-6", 5)))
     assert m.latest_model("sonnet") == "claude-sonnet-pinned"
+
+
+def test_first_text_skips_thinking_block():
+    msg = NS(content=[NS(type="thinking"), NS(type="text", text="answer")])
+    assert m._first_text(msg) == "answer"
+    assert m._first_text(NS(content=[NS(type="thinking")])) == ""
