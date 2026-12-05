@@ -16,6 +16,25 @@ from garminconnect import Garmin
 from db import load_garmin_tokens, save_garmin_tokens
 
 
+def validate_token_keys(tokens) -> None:
+    """Raise ValueError unless tokens is a dict whose keys are all bare filenames.
+
+    Keys are written as files in a temp dir, so a key such as '../../app/main.py'
+    would otherwise write outside it.
+    """
+    if not isinstance(tokens, dict):
+        raise ValueError("tokens must be a JSON object")
+    for key in tokens:
+        if (
+            not isinstance(key, str)
+            or key in ("", ".", "..")
+            or "\\" in key
+            or "\x00" in key
+            or Path(key).name != key
+        ):
+            raise ValueError("invalid token filename")
+
+
 class GarminSession:
     """Context manager that creates a Garmin client from stored tokens."""
 
@@ -32,8 +51,9 @@ class GarminSession:
                 "Run garmin-upload-tokens to set up your Garmin connection."
             )
 
-        self._tmpdir = tempfile.mkdtemp(prefix="garmin_")
         tokens = json.loads(tokens_json)
+        validate_token_keys(tokens)
+        self._tmpdir = tempfile.mkdtemp(prefix="garmin_")
         for filename, content in tokens.items():
             (Path(self._tmpdir) / filename).write_text(
                 content if isinstance(content, str) else json.dumps(content)

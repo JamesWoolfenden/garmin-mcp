@@ -69,7 +69,7 @@ from db import (
     upsert_profile,
     upsert_push_subscription,
 )
-from garmin_client import GarminSession
+from garmin_client import GarminSession, validate_token_keys
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -1568,14 +1568,23 @@ def create_garmin_upload_token(uid: str = Depends(current_user)):
     return {"token": token, "expires_in_minutes": 15}
 
 
+def _check_token_upload(tokens_json: str) -> None:
+    """400 unless the body is a JSON object whose keys are bare filenames."""
+    try:
+        tokens = json.loads(tokens_json)
+    except Exception:
+        raise HTTPException(400, "tokens must be valid JSON")
+    try:
+        validate_token_keys(tokens)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @app.put("/garmin/tokens")
 async def upload_garmin_tokens(request: Request, uid: str = Depends(current_user)):
     """Upload tokens via Firebase auth (used internally)."""
     tokens_json = (await request.body()).decode()
-    try:
-        json.loads(tokens_json)
-    except Exception:
-        raise HTTPException(400, "tokens must be valid JSON")
+    _check_token_upload(tokens_json)
     save_garmin_tokens(uid, tokens_json)
     return {"ok": True}
 
@@ -1590,10 +1599,7 @@ async def upload_garmin_tokens_with_token(request: Request):
     if not uid:
         raise HTTPException(401, "Invalid or expired upload token")
     tokens_json = (await request.body()).decode()
-    try:
-        json.loads(tokens_json)
-    except Exception:
-        raise HTTPException(400, "tokens must be valid JSON")
+    _check_token_upload(tokens_json)
     save_garmin_tokens(uid, tokens_json)
     return {"ok": True}
 
