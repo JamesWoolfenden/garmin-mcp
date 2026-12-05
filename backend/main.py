@@ -128,6 +128,42 @@ app.add_middleware(
 # ── Config ────────────────────────────────────────────────────────────────────
 
 ANTHROPIC_CLIENT = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+
+# Anthropic retires model IDs (claude-sonnet-4-5 went 404 on 2026-11-30 and took
+# the Ask tab down), so resolve the newest model of a family at runtime instead
+# of pinning one. The pinned fallback is only used if the lookup fails.
+_MODEL_FALLBACK = {"sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5"}
+_MODEL_TTL_S = 6 * 3600
+_model_cache: dict[str, tuple[float, str]] = {}
+
+
+def latest_model(family: str) -> str:
+    """Newest `claude-<family>-*` model the API offers.
+
+    Override with MODEL_<FAMILY> (e.g. MODEL_SONNET) to pin one explicitly.
+    """
+    override = os.environ.get(f"MODEL_{family.upper()}")
+    if override:
+        return override
+    now = time.monotonic()
+    hit = _model_cache.get(family)
+    if hit and now - hit[0] < _MODEL_TTL_S:
+        return hit[1]
+    try:
+        prefix = f"claude-{family}-"
+        found = [m for m in ANTHROPIC_CLIENT.models.list(limit=100).data if m.id.startswith(prefix)]
+        if not found:
+            raise LookupError(f"no {prefix}* models returned")
+        model = max(found, key=lambda m: m.created_at).id
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "model lookup failed for %s; using pinned fallback", family, exc_info=True
+        )
+        # Retry soon rather than caching the fallback for hours.
+        _model_cache[family] = (now - _MODEL_TTL_S + 300, _MODEL_FALLBACK[family])
+        return _MODEL_FALLBACK[family]
+    _model_cache[family] = (now, model)
+    return model
 VAPID_PRIVATE_KEY = os.environ["VAPID_PRIVATE_KEY"]
 VAPID_CLAIMS = {"sub": f"mailto:{os.environ.get('VAPID_EMAIL', 'you@example.com')}"}
 INTERNAL_SECRET = os.environ["INTERNAL_SECRET"]
@@ -611,7 +647,7 @@ async def fetch_garmin_activities(uid: str) -> list[dict] | None:
 def claude_parse_log(text: str) -> dict[str, Any]:
     """Classify text as food or activity, then extract the relevant fields."""
     msg = ANTHROPIC_CLIENT.messages.create(
-        model="claude-haiku-4-5-20251001",
+        model=latest_model("haiku"),
         max_tokens=350,
         system=(
             "You are a fitness and nutrition logger. Given free text, decide if it describes "
@@ -875,7 +911,7 @@ def claude_recommend(
         )
 
     msg = ANTHROPIC_CLIENT.messages.create(
-        model="claude-haiku-4-5-20251001",
+        model=latest_model("haiku"),
         max_tokens=175,
         system=(
             "You are an encouraging fitness and nutrition coach for a cyclist. "
@@ -2532,7 +2568,7 @@ async def chat(req: ChatRequest, uid: str = Depends(current_user)):
             rounds += 1
             response = await run_in_threadpool(
                 lambda: ANTHROPIC_CLIENT.messages.create(
-                    model="claude-sonnet-5-5",
+                    model=latest_model("sonnet"),
                     max_tokens=2048,
                     system=system,
                     tools=_GARMIN_TOOLS,
