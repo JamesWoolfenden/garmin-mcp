@@ -35,3 +35,6 @@ venv/
 .vscode/
 .idea/
 *.swp
+
+# sprint-review output
+.reviews/
