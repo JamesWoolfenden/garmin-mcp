@@ -593,6 +593,51 @@ def _compute_vo2max(g, today: date, days: int = 30) -> list[dict[str, Any]]:
     return [r for r in fetched if r is not None]
 
 
+_HRV_DEFAULT_DAYS = 7
+_HRV_MAX_DAYS = 30  # same cap as the MCP get_hrv
+
+
+def _compute_hrv(g, today: date, days: Any = _HRV_DEFAULT_DAYS) -> Any:
+    """Overnight HRV series for the last `days` days (oldest first), using the
+    caller's already-open Garmin session. Same per-day summary shape as the MCP
+    get_hrv. get_hrv_data is one Garmin call per day, so the fetches run
+    concurrently (bounded, as in _compute_vo2max) to stay inside the /chat
+    request budget; a day that fails or has no summary is skipped."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    try:
+        if isinstance(days, bool):
+            raise ValueError
+        days = int(days)
+    except (TypeError, ValueError):
+        days = _HRV_DEFAULT_DAYS
+    days = max(1, min(days, _HRV_MAX_DAYS))
+    all_dates = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+
+    def _fetch_one(d: str) -> dict[str, Any] | None:
+        try:
+            data = g.get_hrv_data(d)
+            summary = (data or {}).get("hrvSummary") or {}
+            if not summary:
+                return None
+            baseline = summary.get("baseline") or {}
+            return {
+                "date": d,
+                "last_night_avg": summary.get("lastNightAvg"),
+                "last_night_5min_high": summary.get("lastNight5MinHigh"),
+                "weekly_avg": summary.get("weeklyAvg"),
+                "status": summary.get("status"),
+                "baseline_low": baseline.get("balancedLow"),
+                "baseline_high": baseline.get("balancedUpper"),
+            }
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=_VO2MAX_FETCH_WORKERS) as pool:
+        fetched = list(pool.map(_fetch_one, all_dates))
+    return [r for r in fetched if r is not None] or {"error": "No HRV data"}
+
+
 def _compute_training_load(g, today: date, days: int = 42) -> dict[str, Any]:
     """Training load trend (CTL/ATL/TSB) using the caller's already-open Garmin
     session (see _compute_weight_trend for why this can't go through garmin_mcp's
@@ -1971,7 +2016,7 @@ _GARMIN_TOOLS = [
             "properties": {
                 "days": {
                     "type": "integer",
-                    "description": "Number of days of HRV history (default 7)",
+                    "description": "Number of days of HRV history (default 7, max 30)",
                 }
             },
             "required": [],
@@ -2263,8 +2308,7 @@ def _execute_garmin_tool(tool_name: str, tool_input: dict, uid: str, client) -> 
     elif tool_name == "get_sleep":
         return _compute_sleep(g, today, offset)
     elif tool_name == "get_hrv":
-        hrv_data = g.get_hrv_data(d_today)
-        return hrv_data or {"error": "No HRV data"}
+        return _compute_hrv(g, today, tool_input.get("days", _HRV_DEFAULT_DAYS))
     elif tool_name == "get_weekly_trends":
         return _compute_weekly_trends(g, today, tool_input.get("weeks", 8))
     elif tool_name == "get_weight":
