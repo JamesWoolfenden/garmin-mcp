@@ -2268,8 +2268,17 @@ def _execute_garmin_tool(tool_name: str, tool_input: dict, uid: str, client) -> 
     elif tool_name == "get_weekly_trends":
         return _compute_weekly_trends(g, today, tool_input.get("weeks", 8))
     elif tool_name == "get_weight":
-        weight = g.get_weigh_ins(d_today, d_today)
-        return weight or {"error": "No weight data"}
+        # Most recent weigh-in within a 30-day window (same window as the MCP
+        # get_weight), not just today: days without a weigh-in are the norm.
+        start = (today - timedelta(days=30)).isoformat()
+        weight = g.get_weigh_ins(start, d_today) or {}
+        summaries = [
+            s for s in weight.get("dailyWeightSummaries") or [] if s.get("summaryDate")
+        ]
+        if not summaries:
+            return {"error": "No weight data"}
+        latest = max(summaries, key=lambda s: s["summaryDate"])
+        return {"dailyWeightSummaries": [latest]}
     elif tool_name == "get_weather":
         from garmin_core import get_weather as _get_weather
 
