@@ -37,4 +37,4 @@ EXPOSE 8080
 
 USER app
 
-CMD ["/bin/sh", "-c", "litestream restore -config /app/litestream.yml -if-replica-exists /data/fuel.db; litestream replicate -config /app/litestream.yml -exec \"uvicorn main:app --host 0.0.0.0 --port $PORT\""]
+CMD ["/bin/sh", "-c", "litestream restore -config /app/litestream.yml -if-replica-exists /data/fuel.db && litestream replicate -config /app/litestream.yml -exec \"uvicorn main:app --host 0.0.0.0 --port $PORT\""]
