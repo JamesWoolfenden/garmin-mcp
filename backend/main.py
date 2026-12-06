@@ -688,7 +688,10 @@ def parse_log_or_502(text: str) -> dict[str, Any]:
         if not isinstance(parsed, dict):
             raise ValueError("reply was not a JSON object")
     except Exception as e:
-        raise HTTPException(502, f"Claude parse failed: {e}")
+        # Log the cause (a retired model, a bad key and a prose reply all look
+        # alike to the caller) but keep SDK error text out of the response.
+        logger.exception("claude parse failed (model=%s): %s", latest_model("haiku"), e)
+        raise HTTPException(502, "Claude parse failed")
     return parsed
 
 

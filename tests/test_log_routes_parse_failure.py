@@ -121,3 +121,25 @@ def test_good_activity_reply_still_200_on_log_and_activity(api):
         assert resp.status_code == 200
         assert resp.json()["type"] == "activity"
         assert resp.json()["kcal"] == 300
+
+
+@pytest.mark.parametrize("path", ROUTES)
+def test_failure_is_logged_with_cause_and_model_but_not_leaked(api, path, monkeypatch, caplog):
+    client = MagicMock()
+    client.messages.create.side_effect = RuntimeError("bad key sk-ant-LEAK")
+    monkeypatch.setattr(m, "ANTHROPIC_CLIENT", client)
+    with caplog.at_level("ERROR", logger=m.logger.name):
+        resp = api.post(path, json={"text": "something"})
+    assert resp.status_code == 502
+    assert "sk-ant-LEAK" not in resp.text
+    rec = [r for r in caplog.records if "parse" in r.getMessage().lower()]
+    assert rec, "the failure must be logged"
+    assert rec[0].exc_info and "sk-ant-LEAK" in str(rec[0].exc_info[1])
+    assert "claude-test" in rec[0].getMessage()
+
+
+def test_food_rejects_an_activity_classification_with_502(api):
+    api.say(_text('{"type": "activity", "name": "ride", "kcal": 300}'))
+    resp = api.post("/food", json={"text": "rode 20 miles"})
+    assert resp.status_code == 502
+    assert api.inserted == []
