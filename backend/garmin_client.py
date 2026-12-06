@@ -53,15 +53,24 @@ class GarminSession:
 
         tokens = json.loads(tokens_json)
         validate_token_keys(tokens)
-        self._tmpdir = tempfile.mkdtemp(prefix="garmin_")
-        for filename, content in tokens.items():
-            (Path(self._tmpdir) / filename).write_text(
-                content if isinstance(content, str) else json.dumps(content)
-            )
+        tmpdir = tempfile.mkdtemp(prefix="garmin_")
+        try:
+            for filename, content in tokens.items():
+                (Path(tmpdir) / filename).write_text(
+                    content if isinstance(content, str) else json.dumps(content)
+                )
 
-        self.client = Garmin()
-        self.client.login(self._tmpdir)
-        return self.client
+            client = Garmin()
+            client.login(tmpdir)
+        except BaseException:
+            # __exit__ never runs when __enter__ raises: remove the plaintext
+            # tokens here. self._tmpdir stays None so a later __exit__ is a
+            # no-op and does not save half-written tokens over the stored ones.
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+        self._tmpdir = tmpdir
+        self.client = client
+        return client
 
     def __exit__(self, *_):
         if self._tmpdir:
