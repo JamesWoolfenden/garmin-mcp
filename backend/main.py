@@ -1452,6 +1452,7 @@ def _manual_activity_view(a: dict, possible_duplicate: bool = False) -> dict:
         "kcal": a["kcal"],
         "avg_power_w": None,
         "id": a["id"],
+        "logged_at": a.get("logged_at"),
         "possible_duplicate": possible_duplicate,
     }
 
