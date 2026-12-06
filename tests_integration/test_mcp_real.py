@@ -164,6 +164,24 @@ def test_backend_mcp_reachable_under_api_prefix(web):
     assert c.post("/api/mcp", headers=HEADERS, json=INIT).status_code == 401
 
 
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/", "/api/mcp"])
+def test_mcp_request_body_is_capped_at_1_mib(web, path):
+    """The global body cap covers the /mcp mount and the /api rewrite, with or
+    without a key, via a declared Content-Length or a streamed body."""
+    main, c = web
+    h = _user(main, "u-cap", "cap@example.com", "key-cap")
+    big = b'{"x":"' + b"x" * (main.MAX_REQUEST_BODY_BYTES + 10) + b'"}'
+    for headers in (h, HEADERS):
+        r = c.post(path, headers=headers, content=big)
+        assert r.status_code == 413, (path, r.status_code)
+        assert r.json() == {"detail": "Request body too large"}
+    # no Content-Length: a generator body is sent chunked
+    r = c.post(path, headers=h, content=(big[i : i + 65536] for i in range(0, len(big), 65536)))
+    assert r.status_code == 413, (path, r.status_code)
+    # a normal call afterwards still works
+    assert c.post(path, headers=h, json=INIT).status_code == 200
+
+
 def test_health_reports_mcp_mounted(web):
     _, c = web
     r = c.get("/health")

@@ -112,7 +112,95 @@ class _PathRewrite:
         await self.inner(scope, receive, send)
 
 
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+
+
+class _BodyLimit:
+    """Global request-body cap (MAX_REQUEST_BODY_BYTES), pure ASGI so nothing
+    is buffered. Largest legitimate body is far below it (chat history of 10
+    messages, a push subscription, MCP JSON-RPC calls); the 64 KiB token
+    routes keep their own tighter cap in _read_token_body.
+
+    An over-limit Content-Length is refused with 413 before the app runs.
+    Otherwise the body is counted as it streams, so a missing or lying
+    Content-Length cannot bypass it: once the total passes the cap the app is
+    told the client disconnected (it stops reading) and a 413 is sent, unless
+    the app had already started its response. Only the request body is
+    limited; responses (including /mcp SSE streams) pass through untouched.
+    """
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    @staticmethod
+    async def _reject(send):
+        body = b'{"detail":"Request body too large"}'
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 413,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.inner(scope, receive, send)
+            return
+
+        for name, value in scope["headers"]:
+            if name == b"content-length":
+                if value.isdigit() and int(value) > MAX_REQUEST_BODY_BYTES:
+                    await self._reject(send)
+                    return
+                break
+
+        total = 0
+        exceeded = False
+        started = False
+
+        async def limited_receive():
+            nonlocal total, exceeded
+            if exceeded:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > MAX_REQUEST_BODY_BYTES:
+                    exceeded = True
+                    return {"type": "http.disconnect"}
+            return message
+
+        async def limited_send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                if exceeded:
+                    return  # the app's reply to a cut-off body: replaced by the 413
+                started = True
+            elif exceeded and not started:
+                return
+            await send(message)
+
+        try:
+            await self.inner(scope, limited_receive, limited_send)
+        except Exception:
+            # The app may blow up on the cut-off body; that is still a 413.
+            if not (exceeded and not started):
+                raise
+        if exceeded and not started:
+            await self._reject(send)
+
+
+# Order: last added is outermost. CORS wraps the cap so its 413 carries CORS
+# headers; the cap wraps the path rewrite and the /mcp mount, so /mcp and
+# /api/mcp are covered too.
 app.add_middleware(_PathRewrite)
+
+app.add_middleware(_BodyLimit)
 
 app.add_middleware(
     CORSMiddleware,
