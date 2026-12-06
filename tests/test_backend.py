@@ -18,9 +18,10 @@ def _make_message(text: str):
 
 
 class TestClaudeParseFood:
-    def setup_method(self):
+    @pytest.fixture(autouse=True)
+    def _client(self, monkeypatch):
         self.mock_client = MagicMock()
-        m.ANTHROPIC_CLIENT = self.mock_client
+        monkeypatch.setattr(m, "ANTHROPIC_CLIENT", self.mock_client)
 
     def test_clean_json(self):
         self.mock_client.messages.create.return_value = _make_message(
@@ -129,9 +130,10 @@ def test_api_prefix_reaches_same_routes(client):
 
 
 class TestNudgeTiming:
-    def setup_method(self):
+    @pytest.fixture(autouse=True)
+    def _client(self, monkeypatch):
         self.mock_client = MagicMock()
-        m.ANTHROPIC_CLIENT = self.mock_client
+        monkeypatch.setattr(m, "ANTHROPIC_CLIENT", self.mock_client)
         self.mock_client.messages.create.return_value = _make_message(
             '{"status": "under", "recommendation": "Go for a walk."}'
         )

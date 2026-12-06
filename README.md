@@ -104,6 +104,14 @@ Then add to `~/.claude/settings.json` (Claude Code) or your Claude Desktop confi
 }
 ```
 
+### Hosted endpoint (no local install)
+
+The app also serves MCP over streamable HTTP, so a client can reach your Garmin data without installing anything. The endpoint is `/api/mcp` on your app's URL (the backend mounts it at `/mcp`). Tools run against the Garmin tokens you uploaded to the app.
+
+1. In the app, press **Generate MCP key** (it is shown once; **Replace key** invalidates the old one).
+2. Send the key with every request as the `X-MCP-Key` header. Requests without a valid key get `401`.
+3. The same `ALLOWED_EMAILS` allow-list applies, so removing a user also cuts off their key.
+
 ### Available tools
 
 | Tool | Description |
@@ -119,6 +127,7 @@ Then add to `~/.claude/settings.json` (Claude Code) or your Claude Desktop confi
 | `get_sleep` | Sleep score, stages (deep/REM/light), SpO2, stress |
 | `get_hrv` | Overnight HRV history — key recovery metric |
 | `get_weekly_trends` | Weekly cycling summary: km, hours, average power |
+| `get_training_load` | Training load trend: fitness (CTL), fatigue (ATL) and form (TSB) estimated from recent rides — use it for overtraining and "should I go hard today" questions |
 | `get_cycling_ftp` | Current FTP and W/kg |
 | `get_vo2max` | VO2max and lactate threshold history |
 | `get_weight` | Weigh-in history: weight, body fat %, muscle mass |

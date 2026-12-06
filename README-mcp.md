@@ -17,6 +17,7 @@ Garmin Connect MCP server — exposes your Garmin health and activity data as to
 | `get_sleep` | Sleep score, stages, SpO2, and stress for any night |
 | `get_hrv` | Overnight HRV readings for the last N days |
 | `get_weekly_trends` | Weekly cycling summary with km, hours, and avg power |
+| `get_training_load` | Training load trend: fitness (CTL), fatigue (ATL) and form (TSB) estimated from recent rides — use it for overtraining and "should I go hard today" questions |
 | `get_cycling_ftp` | Current FTP and W/kg |
 | `get_vo2max` | VO2max and lactate threshold history |
 | `get_weight` | Weigh-in history: weight, body fat %, muscle mass |
@@ -27,7 +28,7 @@ Garmin Connect MCP server — exposes your Garmin health and activity data as to
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.12+
 - A [Garmin Connect](https://connect.garmin.com) account
 
 ## Installation
