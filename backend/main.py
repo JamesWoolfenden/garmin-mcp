@@ -2858,7 +2858,7 @@ async def chat(req: ChatRequest, uid: str = Depends(current_user)):
             if response.stop_reason in ("end_turn", "max_tokens"):
                 # max_tokens still carries a usable (if truncated) answer;
                 # dropping it surfaced as "Sorry, I couldn't complete that".
-                text = next((b.text for b in response.content if hasattr(b, "text")), "")
+                text = _first_text(response)
                 # Persist to encrypted chat history
                 await run_in_threadpool(save_chat_message, uid, "user", req.message)
                 await run_in_threadpool(save_chat_message, uid, "assistant", text)
@@ -2887,6 +2887,10 @@ async def chat(req: ChatRequest, uid: str = Depends(current_user)):
                             garmin_client,
                         )
                     except Exception as e:
+                        # name + uid only: never block.input (user data/tokens)
+                        logger.warning(
+                            "chat tool %s failed for uid=%s", block.name, uid, exc_info=True
+                        )
                         result = {"error": str(e)}
                     tool_results.append(
                         {
