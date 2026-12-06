@@ -182,6 +182,17 @@ _ALLOWED_EMAILS: set[str] = {
     for e in os.environ.get("ALLOWED_EMAILS", "").split(",")
     if e.strip()
 }
+# Fail closed, like INTERNAL_SECRET above: an empty allowlist used to skip the
+# gate entirely, so a blank Secret Manager value would have let every Firebase
+# user in. Production always supplies a non-empty ALLOWED_EMAILS (Terraform
+# reads it from Secret Manager), so refusing to start is safe there. Open
+# access needs the explicit ALLOW_OPEN_ACCESS=1 opt-in (tests/conftest.py).
+_ALLOW_OPEN_ACCESS = os.environ.get("ALLOW_OPEN_ACCESS") == "1"
+if not _ALLOWED_EMAILS and not _ALLOW_OPEN_ACCESS:
+    raise RuntimeError(
+        "ALLOWED_EMAILS must be set to a non-empty value "
+        "(set ALLOW_OPEN_ACCESS=1 to explicitly allow every user)"
+    )
 
 firebase_admin.initialize_app(options={"projectId": "pike-477416"})
 

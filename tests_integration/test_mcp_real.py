@@ -27,6 +27,7 @@ for _k, _v in {
     "VAPID_PRIVATE_KEY": "test-vapid",
     "INTERNAL_SECRET": "test-secret",
     "ALLOWED_EMAILS": "",
+    "ALLOW_OPEN_ACCESS": "1",
     "ADMIN_UID": "test-admin-uid",
 }.items():
     os.environ.setdefault(_k, _v)

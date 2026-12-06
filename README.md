@@ -169,6 +169,7 @@ python -m pytest
 # Frontend tests
 cd ui && npm test
 
-# Run backend locally
-DB_PATH=./dev.db uvicorn backend.main:app --reload
+# Run backend locally (refuses to start with an empty ALLOWED_EMAILS;
+# use ALLOW_OPEN_ACCESS=1 instead for open dev access)
+ALLOWED_EMAILS=you@example.com DB_PATH=./dev.db uvicorn backend.main:app --reload
 ```
