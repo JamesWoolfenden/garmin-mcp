@@ -128,7 +128,7 @@ def test_cold_cache_hung_model_lookup_is_bounded_and_stays_inside_the_deadline(
     events = []
     client, FakeTimeout = _hung_api_client(clock, events)
     monkeypatch.setattr(m, "ANTHROPIC_CLIENT", client)
-    monkeypatch.setattr(m.anthropic, "APITimeoutError", FakeTimeout)
+    monkeypatch.setattr(m.anthropic, "APITimeoutError", FakeTimeout, raising=False)
     monkeypatch.setattr(
         m, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
     )
@@ -152,7 +152,7 @@ def test_model_lookup_time_is_taken_out_of_the_create_budget(
     events = []
     client, FakeTimeout = _hung_api_client(clock, events)
     monkeypatch.setattr(m, "ANTHROPIC_CLIENT", client)
-    monkeypatch.setattr(m.anthropic, "APITimeoutError", FakeTimeout)
+    monkeypatch.setattr(m.anthropic, "APITimeoutError", FakeTimeout, raising=False)
     monkeypatch.setattr(
         m, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
     )
@@ -173,7 +173,7 @@ def test_lookup_that_leaves_too_little_budget_skips_the_create_call(
     events = []
     client, FakeTimeout = _hung_api_client(clock, events)
     monkeypatch.setattr(m, "ANTHROPIC_CLIENT", client)
-    monkeypatch.setattr(m.anthropic, "APITimeoutError", FakeTimeout)
+    monkeypatch.setattr(m.anthropic, "APITimeoutError", FakeTimeout, raising=False)
     monkeypatch.setattr(
         m, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
     )
@@ -245,7 +245,7 @@ def test_sdk_timeout_exception_is_graceful_and_logged(chat, monkeypatch, caplog)
     class FakeTimeout(Exception):
         pass
 
-    monkeypatch.setattr(m.anthropic, "APITimeoutError", FakeTimeout)
+    monkeypatch.setattr(m.anthropic, "APITimeoutError", FakeTimeout, raising=False)
     client = MagicMock()
     client.messages.create.side_effect = FakeTimeout("Request timed out.")
     monkeypatch.setattr(m, "ANTHROPIC_CLIENT", client)
