@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { logEntry, deleteFood, deleteActivity, getBalance, sendChat, getChatHistory, createGarminUploadToken, createMcpKey, getProfile, updateProfile, requestAccess, getCyclingForecast, getProgression } from "./lib/api";
 import { usePush } from "./hooks/usePush";
 import { RIDE_TYPES, RIDE_LENGTHS, RATING_COLOR, formatWindow, inWindow, loadRidePrefs, saveRidePrefs } from "./lib/ride";
@@ -212,7 +213,7 @@ function Chat() {
         {messages.map((m, i) => i < hidden ? null : (
           <div key={i} className={`chat-msg chat-msg-${m.role}`}>
             {m.role === "assistant" ? (
-              <ReactMarkdown>{m.text}</ReactMarkdown>
+              <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.text}</ReactMarkdown>
             ) : (
               m.text
             )}

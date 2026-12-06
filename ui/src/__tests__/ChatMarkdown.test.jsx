@@ -94,4 +94,27 @@ describe("Chat markdown rendering", () => {
     await userEvent.click(screen.getByText("Show 4 earlier messages"));
     expect(screen.getByText("msg 0")).toBeInTheDocument();
   });
+
+  it("renders a markdown table as a real table, not pipe-separated text", async () => {
+    mockApi.getChatHistory.mockResolvedValue([
+      {
+        role: "assistant",
+        text:
+          "Your HRV is slightly low this week.\n\n" +
+          "| Date | Overnight avg (ms) | Status |\n" +
+          "|---|---|---|\n" +
+          "| Mon 30 Nov | 32 | Unbalanced |\n" +
+          "| Fri 4 Dec | 32 | Low |",
+      },
+    ]);
+    render(<App />);
+    await userEvent.click(await screen.findByText("Ask"));
+
+    expect(await screen.findByRole("table")).toBeInTheDocument();
+    expect(screen.getAllByRole("columnheader")).toHaveLength(3);
+    expect(screen.getByRole("cell", { name: "Mon 30 Nov" })).toBeInTheDocument();
+    expect(screen.getAllByRole("row")).toHaveLength(3);
+    // No literal pipe syntax left in the chat.
+    expect(screen.queryByText(/\|---\|/)).not.toBeInTheDocument();
+  });
 });

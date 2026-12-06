@@ -91,6 +91,9 @@ body { font-family: var(--font); color: var(--text); -webkit-font-smoothing: ant
 .chat-msg-assistant pre { background: var(--surface2); border-radius: 6px; padding: 8px 10px; overflow-x: auto; margin: 0 0 8px; }
 .chat-msg-assistant pre code { background: none; padding: 0; }
 .chat-msg-assistant a { color: var(--accent); }
+.chat-msg-assistant table { border-collapse: collapse; margin: 0 0 8px; font-size: 13px; display: block; overflow-x: auto; max-width: 100%; }
+.chat-msg-assistant th, .chat-msg-assistant td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; white-space: nowrap; }
+.chat-msg-assistant th { background: var(--surface2); }
 .signin { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100dvh; gap: 16px; padding: 40px 24px; }
 .signin .wordmark { font-size: 32px; font-weight: 700; color: var(--accent); margin-bottom: 8px; }
 .signin form { width: 100%; max-width: 320px; display: flex; flex-direction: column; gap: 10px; }
