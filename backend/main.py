@@ -680,6 +680,18 @@ def claude_parse_food(text: str) -> dict[str, Any]:
     return result
 
 
+def parse_log_or_502(text: str) -> dict[str, Any]:
+    """claude_parse_log for the HTTP routes: any failure (API error, prose or
+    non-object reply) becomes a 502 instead of a bare 500."""
+    try:
+        parsed = claude_parse_log(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("reply was not a JSON object")
+    except Exception as e:
+        raise HTTPException(502, f"Claude parse failed: {e}")
+    return parsed
+
+
 def _garmin_wellness(uid: str) -> dict[str, Any]:
     """Fetch sleep, HRV, and weight trend for richer recommendations. Fails silently."""
     result: dict[str, Any] = {}
@@ -1010,10 +1022,9 @@ class FoodRequest(BaseModel):
 async def log_food(req: FoodRequest, uid: str = Depends(current_user)):
     if not req.text.strip():
         raise HTTPException(400, "text is required")
-    try:
-        parsed = await run_in_threadpool(claude_parse_food, req.text.strip())
-    except Exception as e:
-        raise HTTPException(502, f"Claude parse failed: {e}")
+    parsed = await run_in_threadpool(parse_log_or_502, req.text.strip())
+    if parsed.get("type") == "activity":
+        raise HTTPException(502, "Claude parse failed: activity")
 
     macros = {
         "carbs_g": int(parsed.get("carbs_g") or 0),
@@ -1061,7 +1072,7 @@ class ActivityRequest(BaseModel):
 
 @app.post("/activity")
 def log_activity(req: ActivityRequest, uid: str = Depends(current_user)):
-    parsed = claude_parse_log(req.text.strip())
+    parsed = parse_log_or_502(req.text.strip())
     entry = {
         "id": str(uuid.uuid4()),
         "user_id": uid,
@@ -1081,7 +1092,9 @@ class LogRequest(BaseModel):
 @app.post("/log")
 async def unified_log(req: LogRequest, uid: str = Depends(current_user)):
     """Single endpoint — Claude decides if the input is food or activity."""
-    parsed = await run_in_threadpool(claude_parse_log, req.text.strip())
+    if not req.text.strip():
+        raise HTTPException(400, "text is required")
+    parsed = await run_in_threadpool(parse_log_or_502, req.text.strip())
     now = datetime.now(timezone.utc).isoformat()
     entry_id = str(uuid.uuid4())
 
