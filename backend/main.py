@@ -22,14 +22,14 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Any
+from typing import Annotated, Any
 
 import firebase_admin
 from firebase_admin import auth as firebase_auth
 from fastapi import FastAPI, HTTPException, Request, Depends
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 import anthropic
 from pywebpush import webpush, WebPushException
 import logging
@@ -1185,8 +1185,13 @@ def health():
 # -- Food ---------------------------------------------------------------------
 
 
+# Longest legitimate log line / chat question is a sentence or two; the UI has
+# no limit of its own, so this (and maxLength in App.jsx) is the cap.
+MAX_TEXT_CHARS = 4000
+
+
 class FoodRequest(BaseModel):
-    text: str
+    text: str = Field(max_length=MAX_TEXT_CHARS)
 
 
 @app.post("/food")
@@ -1238,7 +1243,7 @@ def delete_food(entry_id: str, uid: str = Depends(current_user)):
 
 
 class ActivityRequest(BaseModel):
-    text: str
+    text: str = Field(max_length=MAX_TEXT_CHARS)
 
 
 @app.post("/activity")
@@ -1257,7 +1262,7 @@ def log_activity(req: ActivityRequest, uid: str = Depends(current_user)):
 
 
 class LogRequest(BaseModel):
-    text: str
+    text: str = Field(max_length=MAX_TEXT_CHARS)
 
 
 @app.post("/log")
@@ -1585,8 +1590,16 @@ async def get_balance(uid: str = Depends(current_user), date: str | None = None)
 
 
 class PushSubscription(BaseModel):
-    endpoint: str
-    keys: dict
+    # Real endpoints are < 1 KB; keys are p256dh (~88 chars) and auth (~24).
+    endpoint: str = Field(max_length=2048)
+    keys: dict[str, Annotated[str, Field(max_length=256)]] = Field(max_length=8)
+
+    @field_validator("keys")
+    @classmethod
+    def _short_key_names(cls, v: dict[str, str]) -> dict[str, str]:
+        if any(len(k) > 32 for k in v):
+            raise ValueError("key names must be at most 32 characters")
+        return v
 
 
 @app.post("/push/subscribe")
@@ -2718,14 +2731,22 @@ def _execute_garmin_tool(tool_name: str, tool_input: dict, uid: str, client) -> 
         return {"error": f"Unknown tool: {tool_name}"}
 
 
+# History items are re-sent from stored turns, including assistant replies of up
+# to max_tokens=2048 (~8-10k chars normally; 32000 allows 15 chars/token). If
+# this were tighter than a stored reply every later chat call would 422.
+MAX_HISTORY_TEXT_CHARS = 32000
+# The UI sends messages.slice(-10); the route reads only the last 10.
+MAX_HISTORY_ITEMS = 20
+
+
 class ChatMessage(BaseModel):
-    role: str
-    text: str
+    role: str = Field(max_length=20)
+    text: str = Field(max_length=MAX_HISTORY_TEXT_CHARS)
 
 
 class ChatRequest(BaseModel):
-    message: str
-    history: list[ChatMessage] = []
+    message: str = Field(max_length=MAX_TEXT_CHARS)
+    history: list[ChatMessage] = Field(default=[], max_length=MAX_HISTORY_ITEMS)
 
 
 @app.get("/chat/history")

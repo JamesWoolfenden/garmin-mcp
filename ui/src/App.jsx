@@ -97,7 +97,7 @@ function ActivityForm({ onAdd }) {
   return (
     <form className="activity-form" onSubmit={submit}>
       <input className="log-input activity-name-input" value={text} onChange={e => setText(e.target.value)}
-        placeholder="e.g. 10min indoor skydive" autoFocus autoComplete="off" />
+        placeholder="e.g. 10min indoor skydive" autoFocus autoComplete="off" maxLength={4000} />
       <button className="log-btn" type="submit" disabled={loading || !text.trim()}>
         {loading ? "…" : "Add"}
       </button>
@@ -228,6 +228,7 @@ function Chat() {
           value={input}
           onChange={e => setInput(e.target.value)}
           placeholder="How did I sleep last night?"
+          maxLength={4000}
           disabled={loading}
           autoComplete="off"
         />
@@ -1101,6 +1102,7 @@ export default function App() {
                 value={input}
                 onChange={e => setInput(e.target.value)}
                 placeholder="granola and coffee… or 45min ride…"
+                maxLength={4000}
                 disabled={loading}
                 autoComplete="off"
                 autoCapitalize="none"
