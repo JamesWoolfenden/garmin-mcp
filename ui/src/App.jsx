@@ -63,6 +63,12 @@ function ActivityEntry({ activity, onDelete }) {
         <span className="food-parsed">{activity.name}</span>
         <span className="food-time">
           {new Date(activity.logged_at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" })} · manual
+          {activity.possible_duplicate && (
+            <>
+              {" "}
+              <span className="dup-badge" title="Garmin already synced an activity for this day, so this may be double-counted">possible duplicate</span>
+            </>
+          )}
         </span>
       </div>
       <div className="food-entry-right">
