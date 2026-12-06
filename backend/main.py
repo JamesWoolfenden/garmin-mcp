@@ -1664,6 +1664,31 @@ def create_garmin_upload_token(uid: str = Depends(current_user)):
     return {"token": token, "expires_in_minutes": 15}
 
 
+# A real Garmin token blob (oauth1 + oauth2 JSON) is a few KB.
+MAX_TOKEN_UPLOAD_BYTES = 64 * 1024
+
+
+async def _read_token_body(request: Request) -> str:
+    """Read a token upload body, capped at MAX_TOKEN_UPLOAD_BYTES.
+
+    413 early on an over-limit Content-Length, and again while streaming (the
+    header can be absent when chunked, or wrong), so at most the cap plus one
+    chunk is ever buffered. A non-UTF-8 body is a 400, not a 500.
+    """
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > MAX_TOKEN_UPLOAD_BYTES:
+        raise HTTPException(413, "token upload too large")
+    body = bytearray()
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_TOKEN_UPLOAD_BYTES:
+            raise HTTPException(413, "token upload too large")
+    try:
+        return body.decode()
+    except UnicodeDecodeError:
+        raise HTTPException(400, "tokens must be UTF-8 JSON")
+
+
 def _check_token_upload(tokens_json: str) -> None:
     """400 unless the body is a JSON object whose keys are bare filenames."""
     try:
@@ -1679,7 +1704,7 @@ def _check_token_upload(tokens_json: str) -> None:
 @app.put("/garmin/tokens")
 async def upload_garmin_tokens(request: Request, uid: str = Depends(current_user)):
     """Upload tokens via Firebase auth (used internally)."""
-    tokens_json = (await request.body()).decode()
+    tokens_json = await _read_token_body(request)
     _check_token_upload(tokens_json)
     save_garmin_tokens(uid, tokens_json)
     return {"ok": True}
@@ -1694,7 +1719,7 @@ async def upload_garmin_tokens_with_token(request: Request):
     uid = consume_upload_token(upload_token)
     if not uid:
         raise HTTPException(401, "Invalid or expired upload token")
-    tokens_json = (await request.body()).decode()
+    tokens_json = await _read_token_body(request)
     _check_token_upload(tokens_json)
     save_garmin_tokens(uid, tokens_json)
     return {"ok": True}
