@@ -100,3 +100,15 @@ Ranked by value for this rider divided by effort and risk:
 5. Is the "new data sources out of scope" rule in the pro-cyclist sprint firm, or would Strava as a second source (feature 8) be acceptable later?
 6. Do you want virtual climbing counted anywhere (for example as a motivational figure), or excluded entirely from tour-readiness numbers?
 7. Is a Zwift power meter or smart trainer your primary FTP source? If yes, is it the same device you use outdoors (power meter vs trainer-reported power can differ by several percent)?
+
+## Inspection of real Zwift rides (6 Dec 2026)
+
+Two original FIT files were downloaded from Garmin (a 2x20 FTP workout and a free ride) and decoded with garmin_fit_sdk. Findings:
+
+- Garmin files them as `virtual_ride`; the FIT says manufacturer `zwift`, `sport: cycling`, `sub_sport: virtual_activity`. Any of the three is a reliable indoor flag.
+- 1 Hz records with power, cadence, heart_rate, distance, altitude. A power curve can be computed straight from the records (one 9 s pause gap seen: handle gaps, do not treat as 0 W).
+- Session has NO normalized_power, threshold_power, TSS or intensity_factor: compute them ourselves from records. `get_activity_fit` returns nulls for these on Zwift rides today.
+- No workout / workout_step / ERG messages. A structured workout survives only as lap boundaries (the FTP ride: 10, 5, 20, 10, 20, 15 min laps, the 20 min laps averaging 199 W) plus the activity name.
+- GPS is fake (Watopia, about -11.6, 166.9) and Garmin still reports a polyline. Anything using location (weather, maps) must skip indoor rides. Elevation is virtual.
+- Heart rate can be 0 for a whole ride when no strap was worn: treat 0 as missing.
+- The user moved from Garmin-only spin classes (`indoor_cycling`, no power) to Zwift around 22 Nov 2026, so power history starts 24 Nov 2026.
