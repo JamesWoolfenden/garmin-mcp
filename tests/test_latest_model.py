@@ -19,6 +19,7 @@ def fresh(monkeypatch):
 
 def _client(*ids_with_created):
     c = MagicMock()
+    c.with_options.return_value = c  # lookup goes through with_options(...)
     c.models.list.return_value = NS(data=[NS(id=i, created_at=t) for i, t in ids_with_created])
     return c
 
@@ -28,6 +29,14 @@ def test_picks_newest_of_family_by_created_at(monkeypatch):
     monkeypatch.setattr(m, "ANTHROPIC_CLIENT", c)
     assert m.latest_model("sonnet") == "claude-sonnet-6"
     assert m.latest_model("haiku") == "claude-haiku-9"
+
+
+def test_lookup_uses_short_timeout_and_no_retries(monkeypatch):
+    c = _client(("claude-sonnet-6", 5))
+    monkeypatch.setattr(m, "ANTHROPIC_CLIENT", c)
+    m.latest_model("sonnet")
+    c.with_options.assert_called_once_with(timeout=m._MODEL_LOOKUP_TIMEOUT_S, max_retries=0)
+    assert m._MODEL_LOOKUP_TIMEOUT_S <= 5.0
 
 
 def test_caches_lookup(monkeypatch):
@@ -40,6 +49,7 @@ def test_caches_lookup(monkeypatch):
 
 def test_falls_back_when_lookup_fails_and_retries_soon(monkeypatch):
     c = MagicMock()
+    c.with_options.return_value = c
     c.models.list.side_effect = RuntimeError("boom")
     monkeypatch.setattr(m, "ANTHROPIC_CLIENT", c)
     assert m.latest_model("sonnet") == m._MODEL_FALLBACK["sonnet"]

@@ -127,7 +127,28 @@ app.add_middleware(
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-ANTHROPIC_CLIENT = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"])
+# The SDK default is a 10 minute timeout with 2 retries, far past Cloud Run's
+# 120s request limit and Firebase Hosting's 60s proxy cut. No SDK retries: the
+# SDK sleeps the full Retry-After header between attempts (measured 30s and 90s
+# for one call) and that sleep is outside any timeout, so a single 429 could
+# blow the budget. With max_retries=0 the per-call timeout bounds one call
+# fully (worst case = timeout), and a transient failure surfaces as the
+# existing error / graceful message instead of a hidden wait.
+# Known limits, not solved here: the SDK timeout is per socket read, not total
+# (a slow trickle of bytes can outlast it), and /chat's deadline does not
+# interrupt a tool that is already executing.
+_ANTHROPIC_TIMEOUT_S = 25.0
+_ANTHROPIC_MAX_RETRIES = 0
+# The model lookup (models.list) gets its own much smaller bound: it is a
+# nicety with a pinned fallback, and on a cold cache it runs in the request
+# path of /chat, /food, /activity, /log and the coach call.
+_MODEL_LOOKUP_TIMEOUT_S = 5.0
+
+ANTHROPIC_CLIENT = anthropic.Anthropic(
+    api_key=os.environ["ANTHROPIC_API_KEY"],
+    timeout=_ANTHROPIC_TIMEOUT_S,
+    max_retries=_ANTHROPIC_MAX_RETRIES,
+)
 
 # Anthropic retires model IDs (claude-sonnet-4-5 went 404 on 2026-11-30 and took
 # the Ask tab down), so resolve the newest model of a family at runtime instead
@@ -157,7 +178,10 @@ def latest_model(family: str) -> str:
         return hit[1]
     try:
         prefix = f"claude-{family}-"
-        found = [m for m in ANTHROPIC_CLIENT.models.list(limit=100).data if m.id.startswith(prefix)]
+        lookup = ANTHROPIC_CLIENT.with_options(
+            timeout=_MODEL_LOOKUP_TIMEOUT_S, max_retries=0
+        )
+        found = [m for m in lookup.models.list(limit=100).data if m.id.startswith(prefix)]
         if not found:
             raise LookupError(f"no {prefix}* models returned")
         model = max(found, key=lambda m: m.created_at).id
@@ -2597,6 +2621,19 @@ def get_chat_history(uid: str = Depends(current_user)):
 
 
 _CHAT_SLOW_S = 40  # warn well before Firebase Hosting's 60s proxy limit
+# Hard budget for a whole turn, leaving ~10s under the 60s proxy cut for
+# tool execution jitter and sending the reply. A new round only starts if at
+# least _CHAT_MIN_ROUND_S remain. Worst case per round: the model lookup
+# (resolved first, at most _MODEL_LOOKUP_TIMEOUT_S, normally cached) and then
+# one create call capped at min(25s, time left after the lookup), no retries,
+# so a round ends by the deadline. Tool execution is NOT interrupted by the
+# deadline (a slow tool can still overrun; it is only checked between rounds).
+_CHAT_DEADLINE_S = 50.0
+_CHAT_MIN_ROUND_S = 10.0
+_CHAT_TIMEOUT_MESSAGE = (
+    "Sorry, that took too long. Try a narrower question "
+    "(a shorter date range or fewer things at once)."
+)
 
 
 @app.post("/chat")
@@ -2657,16 +2694,32 @@ async def chat(req: ChatRequest, uid: str = Depends(current_user)):
     outcome = "error"
     try:
         for _ in range(5):  # max 5 tool call rounds
+            # Resolve the model first: a cold-cache lookup costs up to
+            # _MODEL_LOOKUP_TIMEOUT_S and must come out of the budget below,
+            # not run unbounded inside the create call's timeout window.
+            model = await run_in_threadpool(latest_model, "sonnet")
+            remaining = _CHAT_DEADLINE_S - (time.monotonic() - started)
+            if remaining < _CHAT_MIN_ROUND_S:
+                # Not enough time to finish another round: answer gracefully
+                # now rather than let the proxy cut us off with no body.
+                outcome = "timeout"
+                return {"response": _CHAT_TIMEOUT_MESSAGE}
             rounds += 1
-            response = await run_in_threadpool(
-                lambda: ANTHROPIC_CLIENT.messages.create(
-                    model=latest_model("sonnet"),
-                    max_tokens=2048,
-                    system=system,
-                    tools=_GARMIN_TOOLS,
-                    messages=messages,
+            call_timeout = min(_ANTHROPIC_TIMEOUT_S, remaining)
+            try:
+                response = await run_in_threadpool(
+                    lambda: ANTHROPIC_CLIENT.messages.create(
+                        model=model,
+                        max_tokens=2048,
+                        system=system,
+                        tools=_GARMIN_TOOLS,
+                        messages=messages,
+                        timeout=call_timeout,
+                    )
                 )
-            )
+            except anthropic.APITimeoutError:
+                outcome = "timeout"
+                return {"response": _CHAT_TIMEOUT_MESSAGE}
 
             if response.stop_reason in ("end_turn", "max_tokens"):
                 # max_tokens still carries a usable (if truncated) answer;
