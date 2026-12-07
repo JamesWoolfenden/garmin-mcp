@@ -112,6 +112,8 @@ The app also serves MCP over streamable HTTP, so a client can reach your Garmin 
 2. Send the key with every request as the `X-MCP-Key` header. Requests without a valid key get `401`.
 3. The same `ALLOWED_EMAILS` allow-list applies, so removing a user also cuts off their key.
 
+The hosted endpoint serves `get_today_stats`, `get_sedentary_analysis` and `get_power_curve` (see the table below for what they return).
+
 ### Available tools
 
 | Tool | Description |
@@ -128,7 +130,7 @@ The app also serves MCP over streamable HTTP, so a client can reach your Garmin 
 | `get_hrv` | Overnight HRV history — key recovery metric |
 | `get_weekly_trends` | Weekly cycling summary: km, hours, average power |
 | `get_training_load` | Training load trend: fitness (CTL), fatigue (ATL) and form (TSB) estimated from recent rides — use it for overtraining and "should I go hard today" questions |
-| `get_power_curve` | Best average power for 5 s, 1 min, 5 min, 20 min and 60 min over the last N days (default 90) with the ride each came from, the change versus the previous N days, W/kg from your latest weight, and an FTP estimate (95% of best 20 min) next to Garmin's FTP with a note when they differ by more than 5%. Zwift and other indoor rides are included (`indoor`: `all` (default), `indoor` or `outdoor`); rides without power are skipped and counted, and an effort spanning a power dropout or recording gap is not counted. Per-ride power comes from the original FIT file, so rides are analysed a few at a time: when `pending_rides` is above 0 the result is partial, call again. The hosted app also serves it as `GET /api/power-curve?days=90&indoor=all` and in the Ask tab; per-ride results are cached |
+| `get_power_curve` | Best average power for 5 s, 1 min, 5 min, 20 min and 60 min over the last N days (default 90) with the ride each came from, the change versus the previous N days, W/kg from your latest weight, and an FTP estimate (95% of best 20 min) next to Garmin's FTP with a note when they differ by more than 5%. Zwift and other indoor rides are included (`indoor`: `all` (default), `indoor` or `outdoor`); rides without power are skipped and counted, and an effort spanning a power dropout or recording gap is not counted. Per-ride power comes from the original FIT file, so rides are analysed a few at a time: when `pending_rides` is above 0 the result is partial, call again. A ride that fails to download or decode is remembered and not retried for 24 hours (longer if it keeps failing), a ride whose FIT records span more than 36 hours (a bad timestamp) counts as failed, and Garmin rate limiting stops the run early with a note; the hosted app also limits uncached downloads to 60 an hour per user. The hosted app also serves it as `GET /api/power-curve?days=90&indoor=all` and in the Ask tab; per-ride results are cached |
 | `get_cycling_ftp` | Current FTP and W/kg |
 | `get_vo2max` | VO2max and lactate threshold history |
 | `get_weight` | Weigh-in history: weight, body fat %, muscle mass |

@@ -1156,7 +1156,9 @@ def get_power_curve(days: int = 90, indoor: str = "all") -> dict[str, Any]:
         indoor: "all" (default), "indoor" (Zwift and indoor cycling only) or "outdoor".
     """
     if indoor not in POWER_CURVE_INDOOR_CHOICES:
-        raise ToolError(f"indoor must be one of {', '.join(POWER_CURVE_INDOOR_CHOICES)}")
+        raise ToolError(
+            f"indoor must be one of {', '.join(POWER_CURVE_INDOOR_CHOICES)}"
+        )
     started = time.monotonic()
     days = max(POWER_CURVE_MIN_DAYS, min(days, POWER_CURVE_MAX_DAYS))
     today = date.today()

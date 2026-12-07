@@ -810,6 +810,13 @@ _POWER_CURVE_CHAT_MAX_NEW_RIDES = 4
 # One FIT is decoded at a time process-wide (512Mi instance): concurrent requests
 # queue here, and the wait counts against their own time budget.
 _POWER_CURVE_LOCK = threading.Lock()
+# Per-user cap on uncached FIT downloads (each one is a request to Garmin), so that
+# repeated or looped power-curve calls cannot hammer Garmin into rate limiting the
+# account. In memory, so it resets on restart and is per instance (there is one);
+# only touched while holding _POWER_CURVE_LOCK. The other Garmin routes have no such
+# guard; they make one or a few calls per request.
+_POWER_CURVE_DOWNLOADS_PER_HOUR = 60
+_power_curve_downloads: dict[str, list[float]] = {}
 
 
 class PowerCurveBusy(Exception):
@@ -855,20 +862,38 @@ def _compute_power_curve(
     ):
         raise PowerCurveBusy()
     try:
-        return gm.power_curve_report(
+        now = time.monotonic()
+        recent = [t for t in _power_curve_downloads.get(uid, []) if now - t < 3600]
+        allowance = max(0, _POWER_CURVE_DOWNLOADS_PER_HOUR - len(recent))
+        _power_curve_downloads[uid] = recent
+        if not recent:
+            _power_curve_downloads.pop(uid)
+
+        def counted_download(activity_id: str) -> bytes:
+            _power_curve_downloads.setdefault(uid, []).append(time.monotonic())
+            return download(activity_id)
+
+        out = gm.power_curve_report(
             acts,
             today=today,
             days=days,
             indoor=indoor,
-            download=download,
+            download=counted_download,
             cache_get=lambda ids: get_power_curve_cache(uid, ids, version),
             cache_put=lambda aid, res: put_power_curve_cache(uid, aid, version, res),
             weight_kg=weight_kg,
             garmin_ftp=garmin_ftp,
             time_budget_s=budget,
-            max_new_rides=max_new,
+            max_new_rides=min(max_new, allowance),
             started=started,
         )
+        out["throttled"] = allowance < max_new and out["pending_rides"] > 0
+        if out["throttled"]:
+            out["notes"].append(
+                f"Downloads are limited to {_POWER_CURVE_DOWNLOADS_PER_HOUR} an hour per "
+                "user to protect your Garmin account: ask again later for the rest."
+            )
+        return out
     finally:
         _POWER_CURVE_LOCK.release()
 
@@ -2224,6 +2249,34 @@ try:
             ).isoformat()
             data = g.get_heart_rates(d)
         return _analyse_heart_rates(data, d)
+
+    @mcp.tool()
+    def get_power_curve(ctx: Context, days: int = 90, indoor: str = "all") -> dict:
+        """Best average power for 5 s, 1 min, 5 min, 20 min and 60 min over the last
+        `days` days (7-365, default 90) against the days before, with the ride each came
+        from, W/kg and an FTP estimate next to Garmin's. indoor: all, indoor or outdoor
+        (Zwift counts as indoor). Rides are analysed a few at a time: when pending_rides
+        is above 0 the result is partial, call again."""
+        uid = _mcp_user(ctx)
+        started = time.monotonic()
+        if indoor not in ("all", "indoor", "outdoor"):
+            return {"error": "indoor must be one of all, indoor, outdoor"}
+        try:
+            days = int(days)
+        except (TypeError, ValueError):
+            days = 90
+        days = max(POWER_CURVE_MIN_DAYS, min(days, POWER_CURVE_MAX_DAYS))
+        # Same budget as GET /power-curve: /mcp is proxied behind the same 60 s cut.
+        try:
+            with GarminSession(uid) as g:
+                return _compute_power_curve(
+                    g, uid, user_today(uid), days, indoor, started=started
+                )
+        except PowerCurveBusy:
+            return {"error": "Another power curve is being computed; try again shortly."}
+        except Exception as e:
+            logger.warning(f"MCP power curve failed: {e}", exc_info=True)
+            return {"error": "Garmin data unavailable"}
 
     # mcp 2.x defaults to a localhost-only Host allowlist (DNS-rebinding guard
     # for unauthenticated local servers); this one is public and authenticated

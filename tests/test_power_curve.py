@@ -373,15 +373,17 @@ def test_second_call_does_not_download_again(monkeypatch):
     assert second["rides"]["without_power"] == 1
 
 
-def test_failed_download_is_not_cached_and_is_retried(monkeypatch):
+def test_failed_download_is_retried_once_the_negative_cache_expires(monkeypatch):
+    # Changed from "failures are never cached": a failure is now a marker row that
+    # suppresses retries until retry_after (see the negative-cache tests below).
     env = Env({1: const(200, 1300)}, monkeypatch)
     env.fail.add("1")
-    out = env.report([_act(1, 2)])
+    out = env.report([_act(1, 2)], wall=lambda: 0.0)
     assert out["rides"]["failed"] == 1
     assert out["current"] == {}
-    assert env.cache == {}
+    assert env.cache["1"]["failed"] is True
     env.fail.clear()
-    out = env.report([_act(1, 2)])
+    out = env.report([_act(1, 2)], wall=lambda: gm.POWER_CURVE_FAIL_RETRY_MAX_S + 1.0)
     assert out["rides"]["failed"] == 0
     assert out["current"]["20min"]["watts"] == 200
     assert env.downloads == ["1", "1"]
@@ -392,7 +394,7 @@ def test_undecodable_fit_counts_as_failed_not_as_no_power(monkeypatch):
     out = env.report([_act(1, 2)])
     assert out["rides"]["failed"] == 1
     assert out["rides"]["without_power"] == 0
-    assert env.cache == {}
+    assert env.cache["1"]["failed"] is True  # negative-cached, not cached as a result
 
 
 def test_stale_cache_version_is_recomputed(monkeypatch):
@@ -523,6 +525,7 @@ def test_fit_zip_decodes_to_a_power_series_with_gaps():
 
 
 def test_fit_zip_without_a_fit_file_raises():
+    pytest.importorskip("garmin_fit_sdk")  # not installed in the CI test job
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("readme.txt", "x")
@@ -564,6 +567,7 @@ class FakeGarmin:
 
 @pytest.fixture
 def route(monkeypatch):
+    m._power_curve_downloads.clear()
     m.app.dependency_overrides[m.current_user] = lambda: "pc-route-user"
     monkeypatch.setattr(m, "user_today", lambda uid: TODAY)
     holder = {}
@@ -750,3 +754,328 @@ def test_recent_rides_carry_the_indoor_flag():
     )()
     rides = m._recent_rides_from_session(g, 5)
     assert {r["activity_id"]: r["indoor"] for r in rides} == {1: True, 2: False}
+
+
+# ── hardening: dedup default, memory bound, negative cache, rate limits ───────
+
+
+def _pair(watch_minutes=150, ride_minutes=60):
+    """A longer watch-recorded `cycling` ride with no power and a shorter Zwift ride
+    with power, overlapping in time."""
+    watch = {
+        "activityId": 1, "startTimeLocal": "2026-12-01 08:00:00",
+        "duration": watch_minutes * 60, "activityType": {"typeKey": "cycling"},
+        "distance": 50000, "calories": 1500, "avgPower": None,
+    }
+    zwift = {
+        "activityId": 2, "startTimeLocal": "2026-12-01 08:10:00",
+        "duration": ride_minutes * 60, "activityType": {"typeKey": "virtual_ride"},
+        "distance": 30000, "calories": 800, "avgPower": 180, "maxPower": 400,
+    }
+    return watch, zwift
+
+
+def test_dedup_prefers_the_powered_ride_by_default():
+    watch, zwift = _pair()
+    assert [a["activityId"] for a in gm._dedup([watch, zwift])] == [2]
+    assert [a["activityId"] for a in gm._dedup([zwift, watch])] == [2]
+
+
+def test_dedup_longest_wins_when_neither_or_both_report_power_and_when_asked():
+    watch, zwift = _pair()
+    assert gm._dedup([watch, {**zwift, "avgPower": None, "maxPower": None}])[0]["activityId"] == 1
+    assert gm._dedup([{**watch, "avgPower": 120}, zwift])[0]["activityId"] == 1
+    assert gm._dedup([watch, zwift], prefer_power=False)[0]["activityId"] == 1
+
+
+def test_dedup_survives_bad_duration_and_start_time():
+    watch, zwift = _pair()
+    junk = [
+        {**watch, "activityId": 3, "duration": "abc"},
+        {**watch, "activityId": 4, "duration": None, "startTimeLocal": None},
+        {**watch, "activityId": 5, "duration": float("nan")},
+        {"activityId": 6},
+        zwift,
+    ]
+    out = gm._dedup(junk)
+    assert 2 in [a["activityId"] for a in out]
+
+
+def test_recent_rides_lists_the_powered_ride_not_the_longer_unpowered_duplicate():
+    watch, zwift = _pair()
+    g = type("G", (), {"get_activities": staticmethod(lambda s, n: [watch, zwift])})()
+    rides = m._recent_rides_from_session(g, 5)
+    assert [(r["activity_id"], r["avg_power_w"]) for r in rides] == [(2, 180)]
+
+
+# B1: bounded memory regardless of timestamps
+
+
+def test_power_series_rejects_an_implausible_span_without_allocating_it():
+    import tracemalloc
+
+    t0 = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+    recs = [
+        {"timestamp": t0, "power": 100},
+        {"timestamp": t0 + dt.timedelta(days=30), "power": 100},  # stray bad timestamp
+    ]
+    tracemalloc.start()
+    try:
+        with pytest.raises(ValueError, match="implausible"):
+            gm._power_series(recs)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 1_000_000
+    far = [{"timestamp": 0, "power": 1}, {"timestamp": 10**12, "power": 1}]
+    with pytest.raises(ValueError, match="implausible"):
+        gm._power_series(far)
+
+
+def test_power_series_still_accepts_a_long_but_plausible_ride():
+    recs = [{"timestamp": 0, "power": 100}, {"timestamp": 20 * 3600, "power": 100}]
+    assert len(gm._power_series(recs)) == 20 * 3600 + 1
+
+
+def test_fit_size_cap_is_realistic():
+    assert gm._FIT_MAX_BYTES <= 10 * 1024 * 1024
+
+
+def test_stray_timestamp_in_a_real_fit_is_rejected_and_negative_cached():
+    sdk = pytest.importorskip("garmin_fit_sdk")
+    if not hasattr(sdk, "Encoder"):
+        pytest.skip("this garmin_fit_sdk has no Encoder")
+    t0 = dt.datetime(2026, 12, 1, 10, 0, tzinfo=dt.timezone.utc)
+    enc = sdk.Encoder()
+    enc.on_mesg(
+        sdk.Profile["mesg_num"]["FILE_ID"],
+        {"type": "activity", "manufacturer": "development", "product": 0, "time_created": t0, "serial_number": 1},
+    )
+    for sec in (0, 1, 2, 60 * 86400):
+        enc.on_mesg(sdk.Profile["mesg_num"]["RECORD"], {"timestamp": t0 + dt.timedelta(seconds=sec), "power": 200})
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("1.fit", enc.close())
+    cache, calls = {}, []
+
+    def download(aid):
+        calls.append(aid)
+        return buf.getvalue()
+
+    kw = dict(today=TODAY, days=90, indoor="all", download=download,
+              cache_get=lambda ids: {i: cache[i] for i in ids if i in cache},
+              cache_put=cache.__setitem__)
+    out = gm.power_curve_report([_act(1, 2)], **kw)
+    assert out["rides"]["failed"] == 1 and cache["1"]["failed"] is True
+    gm.power_curve_report([_act(1, 2)], **kw)
+    assert calls == ["1"]  # not retried
+
+
+# B2: negative cache
+
+
+def test_failed_ride_is_negative_cached_until_retry_after(monkeypatch):
+    env = Env({1: const(200, 1300)}, monkeypatch)
+    env.fail.add("1")
+    clock = [1_000_000.0]
+    wall = lambda: clock[0]
+    out = env.report([_act(1, 2)], wall=wall)
+    assert out["rides"]["failed"] == 1 and out["current"] == {}
+    assert env.cache["1"]["failed"] is True and env.cache["1"]["failures"] == 1
+    env.report([_act(1, 2)], wall=wall)
+    assert env.downloads == ["1"]  # skipped while the marker is fresh
+    env.fail.clear()
+    clock[0] += gm.POWER_CURVE_FAIL_RETRY_S + 1
+    out = env.report([_act(1, 2)], wall=wall)
+    assert env.downloads == ["1", "1"]
+    assert out["current"]["20min"]["watts"] == 200 and out["rides"]["failed"] == 0
+    assert "failed" not in env.cache["1"]
+
+
+def test_repeated_failures_back_off_longer(monkeypatch):
+    env = Env({}, monkeypatch)
+    env.fail.add("1")
+    clock = [0.0]
+    wall = lambda: clock[0]
+    env.report([_act(1, 2)], wall=wall)
+    first = env.cache["1"]["retry_after"] - clock[0]
+    clock[0] = env.cache["1"]["retry_after"] + 1
+    env.report([_act(1, 2)], wall=wall)
+    assert env.cache["1"]["failures"] == 2
+    second = env.cache["1"]["retry_after"] - clock[0]
+    assert second > first
+    assert second <= gm.POWER_CURVE_FAIL_RETRY_MAX_S
+
+
+def test_known_bad_rides_do_not_use_up_the_new_ride_allowance(monkeypatch):
+    env = Env({i: const(100 + i, 1300) for i in (2, 3)}, monkeypatch)
+    env.fail.add("1")
+    acts = [_act(1, 1), _act(2, 2), _act(3, 3)]
+    wall = lambda: 5.0
+    env.report(acts, wall=wall, max_new_rides=1)  # ride 1 fails and burns the one slot
+    out = env.report(acts, wall=wall, max_new_rides=1)
+    assert env.downloads == ["1", "2"]  # 1 skipped (marker), 2 fetched
+    assert out["rides"]["failed"] == 1 and out["pending_rides"] == 1
+    out = env.report(acts, wall=wall, max_new_rides=1)
+    assert env.downloads == ["1", "2", "3"] and out["pending_rides"] == 0
+
+
+# B3: Garmin rate limiting
+
+
+class GarminConnectTooManyRequestsError(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [GarminConnectTooManyRequestsError("slow down"), RuntimeError("HTTP 429: Too Many Requests")],
+)
+def test_rate_limit_stops_the_ride_loop_and_is_not_negative_cached(monkeypatch, exc):
+    env = Env({i: const(100 + i, 1300) for i in (1, 2, 3, 4)}, monkeypatch)
+    real = env.download
+
+    def download(aid):
+        if aid == "2":
+            env.downloads.append(aid)
+            raise exc
+        return real(aid)
+
+    out = gm.power_curve_report(
+        [_act(i, i) for i in (1, 2, 3, 4)], today=TODAY, days=90, indoor="all",
+        download=download, cache_get=env.cache_get, cache_put=env.cache_put,
+    )
+    assert env.downloads == ["1", "2"]  # 3 and 4 never attempted
+    assert out["rate_limited"] is True and out["complete"] is False
+    assert out["pending_rides"] == 3 and out["rides"]["failed"] == 0
+    assert "2" not in env.cache and "3" not in env.cache
+    assert any("rate" in n.lower() for n in out["notes"])
+
+
+def test_route_caps_uncached_downloads_per_user_per_hour(route):
+    client, holder, mp = route
+    m._power_curve_downloads.clear()
+    mp.setattr(m, "_POWER_CURVE_DOWNLOADS_PER_HOUR", 2)
+    series = {7900 + i: const(100 + i, 1300) for i in range(1, 6)}
+    _wire(holder, mp, series, [_act(7900 + i, i) for i in range(1, 6)])
+    body = client.get("/power-curve").json()
+    assert len(holder["g"].downloads) == 2 and body["pending_rides"] == 3
+    assert body["throttled"] is True
+    body = client.get("/power-curve").json()
+    assert len(holder["g"].downloads) == 2  # allowance used up, nothing hammered
+    assert body["pending_rides"] == 3 and body["throttled"] is True
+    m._power_curve_downloads.clear()
+
+
+# B4: cache rows are validated
+
+
+_GOOD = {"v": 1, "has_power": True, "seconds": 9, "best": {"5": {"w": 100.0, "at_s": 0}}}
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[1, 2]", '"x"', "null", '{"v": 1, "has_power": true}',
+        '{"v": 1, "has_power": true, "best": []}',
+        '{"v": 1, "has_power": true, "best": {"5": {"w": "abc", "at_s": 0}}}',
+        '{"v": 1, "has_power": true, "best": {"5": {"w": 1e999, "at_s": 0}}}',
+        '{"v": 1, "has_power": true, "best": {"7": {"w": 100, "at_s": 0}}}',
+        '{"v": 1, "has_power": true, "best": {"5": {"w": 100}}}',
+        '{"v": 1, "failed": true}',
+    ],
+)
+def test_malformed_cache_rows_are_misses_not_errors(raw):
+    db.get_db().execute(
+        "INSERT OR REPLACE INTO power_curve_cache VALUES (?,?,?,?,?)",
+        ("pc-bad", "9", 1, raw, "x"),
+    )
+    assert db.get_power_curve_cache("pc-bad", ["9"], 1) == {}
+    db.put_power_curve_cache("pc-bad", "10", 1, _GOOD)
+    assert db.get_power_curve_cache("pc-bad", ["10"], 1) == {"10": _GOOD}
+    db.delete_power_curve_cache("pc-bad")
+
+
+def test_route_recomputes_over_a_corrupt_cache_row(route):
+    client, holder, mp = route
+    m._power_curve_downloads.clear()
+    db.get_db().execute(
+        "INSERT OR REPLACE INTO power_curve_cache VALUES (?,?,?,?,?)",
+        ("pc-route-user", "8201", gm.POWER_CURVE_CACHE_VERSION, "[1]", "x"),
+    )
+    _wire(holder, mp, {8201: const(210, 1300)}, [_act(8201, 3)])
+    r = client.get("/power-curve")
+    assert r.status_code == 200 and r.json()["current"]["20min"]["watts"] == 210
+    assert db.get_power_curve_cache("pc-route-user", ["8201"], gm.POWER_CURVE_CACHE_VERSION)["8201"]["has_power"]
+
+
+def test_validator_accepts_real_results_and_markers():
+    assert gm.valid_ride_result(gm.ride_best_efforts(const(200, 1300)))
+    assert gm.valid_ride_result(gm.ride_best_efforts([None] * 10))
+    assert gm.valid_ride_result({"v": 1, "failed": True, "failures": 2, "retry_after": 5.0})
+
+
+# B5: small inputs
+
+
+class _G:
+    def __init__(self, ftp=None, weigh=None):
+        self._ftp, self._weigh = ftp, weigh
+
+    def get_cycling_ftp(self):
+        return self._ftp
+
+    def get_weigh_ins(self, a, b):
+        return self._weigh
+
+
+@pytest.mark.parametrize("ftp", ["abc", -250, 0, "0", float("nan"), float("inf"), [], {}, None])
+def test_garmin_ftp_from_rejects_junk(ftp):
+    assert gm.garmin_ftp_from(_G({"functionalThresholdPower": ftp})) is None
+
+
+def test_garmin_ftp_from_accepts_numbers_and_numeric_strings():
+    assert gm.garmin_ftp_from(_G({"functionalThresholdPower": 250.4})) == 250
+    assert gm.garmin_ftp_from(_G([{"functionalThresholdPower": "240"}])) == 240
+
+
+@pytest.mark.parametrize("grams", [-5000, 0, "x", float("nan"), None])
+def test_weight_from_rejects_junk(grams):
+    g = _G(weigh={"dailyWeightSummaries": [{"summaryDate": "2026-12-01", "latestWeight": {"weight": grams}}]})
+    assert gm.latest_weight_kg_from(g, TODAY) is None
+
+
+def test_report_survives_a_bad_activity_in_the_list(monkeypatch):
+    env = Env({1: const(200, 1300)}, monkeypatch)
+    bad = _act(2, 3)
+    bad["duration"] = "oops"
+    bad["startTimeLocal"] = None
+    out = env.report([_act(1, 2), bad, {"activityId": 9}])
+    assert out["current"]["20min"]["watts"] == 200
+
+
+# A1: the hosted MCP tool
+
+
+def test_hosted_mcp_power_curve_tool(route):
+    client, holder, mp = route
+    m._power_curve_downloads.clear()
+    mp.setattr(m, "_mcp_user", lambda ctx: "pc-route-user")
+    _wire(holder, mp, {8301: const(210, 1300)}, [_act(8301, 3, "virtual_ride")])
+    out = m.get_power_curve(object(), days=30)
+    assert out["current"]["20min"]["watts"] == 210 and out["current"]["20min"]["indoor"] is True
+    assert m.get_power_curve(object(), days=30, indoor="outdoor")["current"] == {}
+    assert "error" in m.get_power_curve(object(), indoor="nope")
+    assert m.get_power_curve(object(), days=1)["window"]["days"] == gm.POWER_CURVE_MIN_DAYS
+    assert m.get_power_curve(object(), days=9999)["window"]["days"] == gm.POWER_CURVE_MAX_DAYS
+
+
+@pytest.mark.parametrize(
+    "msg,expected",
+    [("HTTP 429", True), ("Too Many Requests", True), ("activity 14290 not found", False), ("500 error", False)],
+)
+def test_rate_limit_detection_matches_429_as_a_whole_word(msg, expected):
+    assert gm.is_rate_limit_error(RuntimeError(msg)) is expected
+    wrapped = RuntimeError("download failed")
+    wrapped.__cause__ = RuntimeError(msg)
+    assert gm.is_rate_limit_error(wrapped) is expected

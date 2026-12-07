@@ -122,6 +122,7 @@ def test_backend_authenticated_call_reaches_tool_with_the_right_uid(web, monkeyp
         "/mcp/", headers=h, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
     )
     assert "get_today_stats" in listed.text and "get_sedentary_analysis" in listed.text
+    assert "get_power_curve" in listed.text
     assert "ctx" not in listed.text, "Context param leaked into the tool schema"
     r = c.post("/mcp/", headers=h, json=_call("get_today_stats"))
     assert r.status_code == 200 and '"isError":true' not in r.text, r.text

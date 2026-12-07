@@ -381,7 +381,11 @@ def delete_mcp_api_keys(user_id: str) -> None:
 def get_power_curve_cache(
     user_id: str, activity_ids: list[str], version: int
 ) -> dict[str, dict]:
-    """Cached per-ride results for this user and algorithm version, by activity id."""
+    """Cached per-ride results (or failure markers) for this user and algorithm version,
+    by activity id. Rows that fail garmin_core.valid_ride_result are left out, so the
+    caller recomputes and overwrites them."""
+    from garmin_core import valid_ride_result
+
     out: dict[str, dict] = {}
     ids = [str(i) for i in activity_ids]
     for start in range(0, len(ids), 500):  # stay under SQLite's variable limit
@@ -397,9 +401,11 @@ def get_power_curve_cache(
         )
         for r in rows:
             try:
-                out[r["activity_id"]] = json.loads(r["result_json"])
+                res = json.loads(r["result_json"])
             except ValueError:
                 continue  # corrupt row: treated as a miss and recomputed
+            if valid_ride_result(res):  # wrong shape / NaN / non-numeric: also a miss
+                out[r["activity_id"]] = res
     return out
 
 
