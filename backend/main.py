@@ -257,6 +257,32 @@ def _first_text(msg) -> str:
     return next((b.text for b in msg.content if hasattr(b, "text")), "")
 
 
+# The small structured calls (log parsing, balance recommendation) have tight
+# max_tokens budgets. Newer models think by default and the thinking counts
+# against max_tokens, so the answer can be cut off or never start (seen with
+# claude-haiku-5-5: stop_reason max_tokens, JSON truncated, "Activity data
+# unavailable" banner). Switch thinking off for those calls.
+_NO_THINKING = {"type": "disabled"}
+
+
+def _json_from_reply(raw: str) -> Any:
+    """Parse the JSON a model was asked to return. Tolerates markdown fences
+    and a sentence of preamble before the object (Haiku sometimes adds one)."""
+    raw = raw.strip().replace("```json", "").replace("```", "").strip()
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(raw):
+        if ch in "{[":
+            try:
+                return decoder.raw_decode(raw[i:])[0]
+            except json.JSONDecodeError:
+                continue
+    raise json.JSONDecodeError("no JSON object in model reply", raw, 0)
+
+
 def latest_model(family: str) -> str:
     """Newest `claude-<family>-*` model the API offers.
 
@@ -940,6 +966,7 @@ def claude_parse_log(text: str) -> dict[str, Any]:
     msg = ANTHROPIC_CLIENT.messages.create(
         model=latest_model("haiku"),
         max_tokens=350,
+        thinking=_NO_THINKING,
         system=(
             "You are a fitness and nutrition logger. Given free text, decide if it describes "
             "food/drink or a physical activity, then extract the relevant data. "
@@ -951,8 +978,7 @@ def claude_parse_log(text: str) -> dict[str, Any]:
         ),
         messages=[{"role": "user", "content": text}],
     )
-    raw = _first_text(msg).strip().replace("```json", "").replace("```", "").strip()
-    parsed = json.loads(raw)
+    parsed = _json_from_reply(_first_text(msg))
     if isinstance(parsed, list):
         parsed = parsed[0] if parsed else {}
     return parsed
@@ -1219,6 +1245,7 @@ def claude_recommend(
     msg = ANTHROPIC_CLIENT.messages.create(
         model=latest_model("haiku"),
         max_tokens=175,
+        thinking=_NO_THINKING,
         system=(
             "You are an encouraging fitness and nutrition coach for a cyclist. "
             "Be positive and solution-focused — offer suggestions, not criticism. "
@@ -1247,9 +1274,7 @@ def claude_recommend(
             }
         ],
     )
-    raw = _first_text(msg).strip()
-    raw = raw.replace("```json", "").replace("```", "").strip()
-    return json.loads(raw)
+    return _json_from_reply(_first_text(msg))
 
 
 # Hosts of the browser push services. A subscription endpoint is fetched
@@ -1675,7 +1700,8 @@ async def _compute_balance(uid: str, for_date: str | None = None) -> dict:
             agg["macros_today"],
             goal_context(profile, user_today(uid)),
         )
-    except Exception:
+    except Exception as e:
+        logger.warning("claude recommend failed (model=%s): %s", latest_model("haiku"), e)
         net = agg["kcal_in"] - kcal_burned
         rec = {
             "status": "on_track" if net <= kcal_target else "over",
