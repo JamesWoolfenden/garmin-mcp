@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { niceTicks, shortDate } from "./lib/chart";
 import { logEntry, deleteFood, deleteActivity, getBalance, sendChat, getChatHistory, createGarminUploadToken, createMcpKey, getProfile, updateProfile, requestAccess, getCyclingForecast, getProgression } from "./lib/api";
 import { usePush } from "./hooks/usePush";
 import { RIDE_TYPES, RIDE_LENGTHS, RATING_COLOR, formatWindow, inWindow, loadRidePrefs, saveRidePrefs } from "./lib/ride";
@@ -632,22 +633,50 @@ function SignIn() {
   );
 }
 
-function Sparkline({ data, width = 280, height = 48, color = "var(--accent)" }) {
-  if (!data || data.length < 2) {
+export function LineChart({ data, unit = "", color = "var(--accent)", label = "Chart" }) {
+  const pts = (data || [])
+    .map(d => ({ t: new Date(`${String(d.date).slice(0, 10)}T00:00:00`).getTime(), y: d.y, date: d.date }))
+    .filter(d => Number.isFinite(d.t) && Number.isFinite(d.y))
+    .sort((a, b) => a.t - b.t);
+  if (pts.length < 2) {
     return <p style={{fontSize:"12px",color:"var(--muted)"}}>Not enough data yet.</p>;
   }
-  const ys = data.map(d => d.y);
-  const min = Math.min(...ys), max = Math.max(...ys);
-  const range = max - min || 1;
-  const pad = 4;
-  const points = data.map((d, i) => {
-    const x = pad + (i / (data.length - 1)) * (width - pad * 2);
-    const y = height - pad - ((d.y - min) / range) * (height - pad * 2);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
-  }).join(" ");
+  const W = 320, H = 150;
+  const m = { l: 40, r: 14, t: 12, b: 24 };
+  const { ticks, lo, hi, decimals } = niceTicks(
+    Math.min(...pts.map(p => p.y)), Math.max(...pts.map(p => p.y)));
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
+  const x = t => m.l + ((t - t0) / (t1 - t0 || 1)) * (W - m.l - m.r);
+  const y = v => m.t + (1 - (v - lo) / (hi - lo || 1)) * (H - m.t - m.b);
+  const line = pts.map(p => `${x(p.t).toFixed(1)},${y(p.y).toFixed(1)}`).join(" ");
+  const last = pts[pts.length - 1];
+  const mid = pts[Math.floor((pts.length - 1) / 2)];
+  const xLabels = [
+    { p: pts[0], anchor: "start" },
+    ...(pts.length > 2 && mid.t !== t0 && mid.t !== t1 ? [{ p: mid, anchor: "middle" }] : []),
+    { p: last, anchor: "end" },
+  ];
+  const txt = { fontSize: 10, fill: "var(--muted)", fontVariantNumeric: "tabular-nums" };
+  const fmt = v => v.toFixed(decimals);
   return (
-    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} style={{display:"block",maxWidth:"100%"}}>
-      <polyline points={points} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img"
+      aria-label={`${label}: ${fmt(pts[0].y)}${unit} on ${shortDate(pts[0].date)} to ${fmt(last.y)}${unit} on ${shortDate(last.date)}`}
+      style={{display:"block",maxWidth:"100%"}}>
+      {ticks.map(v => (
+        <g key={v}>
+          <line x1={m.l} x2={W - m.r} y1={y(v)} y2={y(v)} style={{stroke:"var(--border)"}} strokeWidth="1" />
+          <text x={m.l - 6} y={y(v) + 3} textAnchor="end" style={txt}>{fmt(v)}</text>
+        </g>
+      ))}
+      {xLabels.map(({ p, anchor }) => (
+        <text key={p.t} x={x(p.t)} y={H - 6} textAnchor={anchor} style={txt}>{shortDate(p.date)}</text>
+      ))}
+      <polyline points={line} fill="none" style={{stroke:color}} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+      {pts.map(p => (
+        <circle key={p.t} cx={x(p.t)} cy={y(p.y)} r={p === last ? 3.5 : 2} style={{fill:color}}>
+          <title>{`${shortDate(p.date)}: ${fmt(p.y)}${unit}`}</title>
+        </circle>
+      ))}
     </svg>
   );
 }
@@ -889,10 +918,10 @@ export function CyclingProgress() {
 
   const vo2Points = (progression?.vo2max || [])
     .filter(d => d.vo2max != null)
-    .map(d => ({ y: d.vo2max }));
+    .map(d => ({ date: d.date, y: d.vo2max }));
   const weightPoints = (progression?.weight_trend || [])
     .filter(d => d.avg_weight_kg != null)
-    .map(d => ({ y: d.avg_weight_kg }));
+    .map(d => ({ date: d.week_end || d.week_start, y: d.avg_weight_kg }));
   const latestWeight = progression?.weight_trend?.length
     ? progression.weight_trend[progression.weight_trend.length - 1]
     : null;
@@ -938,14 +967,14 @@ export function CyclingProgress() {
       <WeatherDetailModal day={selectedDay} onClose={() => setSelectedDay(null)} />
 
       <CollapsibleSection id="vo2" title="Fitness (VO2max)">
-        <Sparkline data={vo2Points} />
+        <LineChart data={vo2Points} label="VO2max" />
         <p style={{fontSize:"12px",color:"var(--muted)",marginTop:"4px"}}>
           {latestVo2 ? `Latest: ${latestVo2.vo2max}` : "No VO2max data yet."}
         </p>
       </CollapsibleSection>
 
       <CollapsibleSection id="weight" title="Weight trend">
-        <Sparkline data={weightPoints} color="var(--ok)" />
+        <LineChart data={weightPoints} unit=" kg" color="var(--ok)" label="Weight" />
         <p style={{fontSize:"12px",color:"var(--muted)",marginTop:"4px"}}>
           {latestWeight
             ? `${latestWeight.avg_weight_kg}kg${
