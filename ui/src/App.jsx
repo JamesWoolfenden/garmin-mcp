@@ -2,9 +2,10 @@ import React, { useState, useEffect, useRef, useCallback } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { niceTicks, shortDate } from "./lib/chart";
-import { logEntry, deleteFood, deleteActivity, getBalance, sendChat, getChatHistory, createGarminUploadToken, createMcpKey, getProfile, updateProfile, requestAccess, getCyclingForecast, getProgression } from "./lib/api";
+import { logEntry, deleteFood, deleteActivity, getBalance, sendChat, getChatHistory, createGarminUploadToken, createMcpKey, getProfile, updateProfile, requestAccess, getCyclingForecast, getProgression, getPowerCurve } from "./lib/api";
 import { usePush } from "./hooks/usePush";
 import { RIDE_TYPES, RIDE_LENGTHS, RATING_COLOR, formatWindow, inWindow, loadRidePrefs, saveRidePrefs } from "./lib/ride";
+import { POWER_DURATIONS, POWER_INDOOR, POWER_PERIODS, MAX_POWER_CALLS, POWER_RETRY_MS, MAX_POWER_429_RETRIES, loadPowerPrefs, savePowerPrefs, barPercent, formatChange } from "./lib/power";
 import { useAuth } from "./hooks/useAuth";
 import { signInWithGoogle, signInWithEmail, registerWithEmail, signOutUser, sendVerificationEmail, refreshEmailVerified } from "./firebase";
 import "./App.css";
@@ -955,6 +956,216 @@ export function CollapsibleSection({ id, title, children }) {
   );
 }
 
+// Power curve: best 5 s / 1 min / 5 min / 20 min / 60 min efforts. An uncached
+// request only analyses a bounded number of rides and answers complete:false,
+// so this keeps asking (capped, cancellable) until the backend says complete.
+export function PowerCurve() {
+  const [prefs, setPrefs] = useState(loadPowerPrefs);
+  const [data, setData] = useState(null);
+  const [status, setStatus] = useState("loading"); // loading | done | capped | limited | error
+  const [error, setError] = useState(null);
+  const [attempt, setAttempt] = useState(0); // bump to restart the loop
+
+  const changePrefs = (next) => {
+    setPrefs(next);
+    savePowerPrefs(next);
+  };
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer = null;
+    const sleep = (ms) => new Promise((resolve) => { timer = setTimeout(resolve, ms); });
+    setData(null);
+    setError(null);
+    setStatus("loading");
+    (async () => {
+      let calls = 0;
+      let busyRetries = 0;
+      while (!cancelled) {
+        calls += 1;
+        let r;
+        try {
+          r = await getPowerCurve(prefs.days, prefs.indoor);
+        } catch (e) {
+          if (cancelled) return;
+          const msg = e?.message || "";
+          // 429: another request holds the decode slot, so wait and try again.
+          if (msg.startsWith("429") && busyRetries < MAX_POWER_429_RETRIES && calls < MAX_POWER_CALLS) {
+            busyRetries += 1;
+            await sleep(POWER_RETRY_MS);
+            continue;
+          }
+          setError(msg.startsWith("502") ? "Garmin is unavailable right now." : msg || "Request failed.");
+          setStatus("error");
+          return;
+        }
+        if (cancelled) return;
+        setData(r);
+        if (r.rate_limited || r.throttled) { setStatus("limited"); return; }
+        if (r.complete) { setStatus("done"); return; }
+        if (calls >= MAX_POWER_CALLS) { setStatus("capped"); return; }
+      }
+    })();
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [prefs.days, prefs.indoor, attempt]);
+
+  const seg = (active) => `push-btn${active ? " active" : ""}`;
+  const retry = () => setAttempt((n) => n + 1);
+  const muted = { fontSize: "12px", color: "var(--muted)" };
+
+  const current = data?.current || {};
+  const hasWeight = data?.weight_kg != null;
+  const maxWatts = Math.max(0, ...POWER_DURATIONS.map((d) => current[d.key]?.watts || 0));
+  const hasEfforts = maxWatts > 0;
+  const ftp = data?.ftp;
+  const skipped = data?.rides?.without_power;
+
+  return (
+    <div>
+      <div style={{display:"flex",gap:"6px",flexWrap:"wrap",alignItems:"center",marginBottom:"10px"}}>
+        <div role="group" aria-label="Indoor filter" style={{display:"flex",gap:"4px"}}>
+          {POWER_INDOOR.map((o) => (
+            <button key={o.id} type="button" className={seg(prefs.indoor === o.id)}
+              aria-pressed={prefs.indoor === o.id}
+              onClick={() => changePrefs({ ...prefs, indoor: o.id })}>{o.label}</button>
+          ))}
+        </div>
+        <div role="group" aria-label="Period" style={{display:"flex",gap:"4px"}}>
+          {POWER_PERIODS.map((d) => (
+            <button key={d} type="button" className={seg(prefs.days === d)}
+              aria-pressed={prefs.days === d}
+              onClick={() => changePrefs({ ...prefs, days: d })}>{d}d</button>
+          ))}
+        </div>
+      </div>
+
+      {status === "error" && (
+        <p role="alert" style={{fontSize:"13px",color:"var(--over)",marginBottom:"8px"}}>
+          Couldn't load power data. {error}{" "}
+          <button type="button" className="link-btn" onClick={retry}>Retry</button>
+        </p>
+      )}
+      {status === "loading" && !data && <p style={{fontSize:"13px",color:"var(--muted)"}}>Loading…</p>}
+      {data && (status === "loading" || status === "capped" || (status === "limited" && !data.complete)) && data.pending_rides > 0 && (
+        <p role="status" style={{...muted,marginBottom:"8px"}}>
+          {status === "loading" && <>Analysing rides… {data.pending_rides} left</>}
+          {status === "capped" && (
+            <>Still analysing, {data.pending_rides} left.{" "}
+              <button type="button" className="link-btn" onClick={retry}>Continue</button></>
+          )}
+          {status === "limited" && <>{data.pending_rides} rides not analysed yet.</>}
+        </p>
+      )}
+      {status === "limited" && (
+        <p role="status" style={{fontSize:"13px",color:"var(--warn)",marginBottom:"8px"}}>
+          {data?.notes?.length ? data.notes[0] : "Garmin is limiting requests."}{" "}
+          <button type="button" className="link-btn" onClick={retry}>Try again later</button>
+        </p>
+      )}
+
+      {data && !hasEfforts && status !== "loading" && (
+        <p style={{fontSize:"13px",color:"var(--muted)"}}>
+          Not enough data yet. Rides with a power meter will appear here once analysed.
+        </p>
+      )}
+
+      {data && (hasEfforts || status === "loading") && (
+        <div style={{overflowX:"auto"}}>
+          <table className="power-table">
+            <thead>
+              <tr>
+                <th scope="col">Duration</th>
+                <th scope="col">Best</th>
+                {hasWeight && <th scope="col">W/kg</th>}
+                <th scope="col"><span className="sr-only">Relative size</span></th>
+                <th scope="col">vs previous</th>
+                <th scope="col">Ride</th>
+              </tr>
+            </thead>
+            <tbody>
+              {POWER_DURATIONS.map((d) => {
+                const e = current[d.key];
+                const ch = formatChange(data.change?.[d.key]);
+                return (
+                  <tr key={d.key}>
+                    <th scope="row">{d.label}</th>
+                    {e ? (
+                      <>
+                        <td className="power-num">{e.watts}</td>
+                        {hasWeight && <td className="power-num">{e.w_per_kg != null ? e.w_per_kg.toFixed(2) : "\u2014"}</td>}
+                        <td aria-hidden="true">
+                          <div className="power-bar"><div style={{width:`${barPercent(e.watts, maxWatts)}%`}} /></div>
+                        </td>
+                        <td>
+                          {ch ? (
+                            <span className={`power-change ${ch.dir}`}>
+                              <span aria-hidden="true">{ch.dir === "up" ? "▲" : ch.dir === "down" ? "▼" : "▬"}</span> {ch.text}
+                            </span>
+                          ) : <span style={muted}>{"\u2014"}</span>}
+                        </td>
+                        <td className="power-ride">
+                          <span style={muted}>{e.date}</span>{" "}
+                          <span title={e.name}>{e.name && e.name.length > 22 ? `${e.name.slice(0, 21)}…` : e.name}</span>
+                          {e.indoor && <>{" "}<span className="dup-badge">indoor</span></>}
+                        </td>
+                      </>
+                    ) : (
+                      <>
+                        <td className="power-num">{"\u2014"}</td>
+                        {hasWeight && <td className="power-num">{"\u2014"}</td>}
+                        <td aria-hidden="true" />
+                        <td colSpan={2} style={muted}>no effort</td>
+                      </>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {ftp?.estimate_w != null && (
+        <div className="power-ftp">
+          <div>
+            <div style={muted}>Estimated FTP</div>
+            <div className="power-ftp-num">{Math.round(ftp.estimate_w)} W</div>
+            {ftp.estimate_w_per_kg != null && <div style={muted}>{ftp.estimate_w_per_kg.toFixed(2)} W/kg</div>}
+            <div style={muted}>{ftp.basis}</div>
+          </div>
+          <div>
+            <div style={muted}>Garmin FTP</div>
+            {ftp.garmin_ftp_w != null ? (
+              <>
+                <div className="power-ftp-num">{Math.round(ftp.garmin_ftp_w)} W</div>
+                {ftp.garmin_ftp_w_per_kg != null && <div style={muted}>{ftp.garmin_ftp_w_per_kg.toFixed(2)} W/kg</div>}
+              </>
+            ) : <div style={muted}>not set</div>}
+          </div>
+        </div>
+      )}
+      {ftp?.estimate_w != null && (
+        <p style={{...muted,marginTop:"6px"}}>
+          The estimate is a floor worked out from your best 20-minute effort, not a test result.
+          {ftp.note ? ` ${ftp.note}` : ""}
+        </p>
+      )}
+
+      {skipped > 0 && (
+        <p style={{...muted,marginTop:"6px"}}>{skipped} {skipped === 1 ? "ride" : "rides"} skipped (no power data)</p>
+      )}
+      {data?.notes?.length > 0 && (
+        <details style={{...muted,marginTop:"6px"}}>
+          <summary style={{cursor:"pointer"}}>About these numbers</summary>
+          <ul style={{margin:"6px 0 0 18px"}}>
+            {data.notes.map((n, i) => <li key={i}>{n}</li>)}
+          </ul>
+        </details>
+      )}
+    </div>
+  );
+}
+
 export function CyclingProgress() {
   const [forecast, setForecast] = useState(null);
   const [forecastError, setForecastError] = useState(null);
@@ -1047,6 +1258,10 @@ export function CyclingProgress() {
         <p style={{fontSize:"12px",color:"var(--muted)",marginTop:"4px"}}>
           {latestVo2 ? `Latest: ${latestVo2.vo2max}` : "No VO2max data yet."}
         </p>
+      </CollapsibleSection>
+
+      <CollapsibleSection id="power" title="Power">
+        <PowerCurve />
       </CollapsibleSection>
 
       <CollapsibleSection id="weight" title="Weight trend">

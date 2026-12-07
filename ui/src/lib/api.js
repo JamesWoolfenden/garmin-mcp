@@ -54,3 +54,5 @@ export const requestAccess = () => req("/access-request", { method: "POST" });
 export const getCyclingForecast = (rideType = "road", minHours = 2) =>
   req(`/cycling-forecast?ride_type=${encodeURIComponent(rideType)}&min_hours=${minHours}`);
 export const getProgression = () => req("/progression");
+export const getPowerCurve = (days = 90, indoor = "all") =>
+  req(`/power-curve?days=${encodeURIComponent(days)}&indoor=${encodeURIComponent(indoor)}`);

@@ -13,6 +13,7 @@ vi.mock("../firebase", () => ({
 vi.mock("../lib/api", () => ({
   getCyclingForecast: vi.fn(),
   getProgression: vi.fn(),
+  getPowerCurve: vi.fn().mockResolvedValue({ current: {}, complete: true }),
   createGarminUploadToken: vi.fn(),
   createMcpKey: vi.fn(),
 }));
