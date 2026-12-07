@@ -16,7 +16,7 @@ export const POWER_PERIODS = [30, 90, 365];
 
 // Automatic follow-up calls per load (an uncached request only analyses a
 // bounded number of rides, so the UI keeps asking until complete).
-export const MAX_POWER_CALLS = 8;
+export const MAX_POWER_CALLS = 20;
 // Wait before retrying a 429 (another request holds the decode slot).
 export const POWER_RETRY_MS = 4000;
 export const MAX_POWER_429_RETRIES = 3;

@@ -1045,7 +1045,7 @@ export function PowerCurve() {
           <button type="button" className="link-btn" onClick={retry}>Retry</button>
         </p>
       )}
-      {status === "loading" && !data && <p style={{fontSize:"13px",color:"var(--muted)"}}>Loading…</p>}
+      {status === "loading" && !data && <p style={{fontSize:"13px",color:"var(--muted)"}}>Analysing your rides… the first load takes a minute or two (each ride is analysed once, then remembered). Results appear as they come in.</p>}
       {data && (status === "loading" || status === "capped" || (status === "limited" && !data.complete)) && data.pending_rides > 0 && (
         <p role="status" style={{...muted,marginBottom:"8px"}}>
           {status === "loading" && <>Analysing rides… {data.pending_rides} left</>}
