@@ -105,7 +105,9 @@ def test_third_party_synced_activity_counted_exactly_once():
     activities = [
         {
             "name": "Zwift ride",
-            "type": "virtual_cycling",
+            # Real Garmin typeKey for a Zwift ride, as _garmin_activities emits it.
+            "type": "virtual_ride",
+            "indoor": True,
             "duration_min": 45,
             "distance_km": 18,
             "kcal": 500,

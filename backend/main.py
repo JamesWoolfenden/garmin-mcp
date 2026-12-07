@@ -506,7 +506,7 @@ def _garmin_activities(uid: str) -> list[dict] | None:
         with GarminSession(uid) as g:
             today = user_today(uid).isoformat()
             raw = g.get_activities(0, 20)
-            from garmin_core import _dedup
+            from garmin_core import _activity_indoor, _dedup
 
             todays = [
                 a for a in _dedup(raw) if a.get("startTimeLocal", "")[:10] == today
@@ -518,6 +518,7 @@ def _garmin_activities(uid: str) -> list[dict] | None:
                     {
                         "name": (a.get("activityName") or "")[:100],
                         "type": a.get("activityType", {}).get("typeKey"),
+                        "indoor": _activity_indoor(a),
                         "duration_min": int(a.get("duration", 0) // 60),
                         "distance_km": round(a.get("distance", 0) / 1000, 2),
                         "kcal": net_kcal,
@@ -2391,7 +2392,11 @@ _GARMIN_TOOLS = [
         "name": "get_weekly_trends",
         "description": (
             "Get weekly cycling summary (outdoor and Zwift rides) with ride count, "
-            "km, hours, and average power, oldest week first."
+            "km, hours, and average power, oldest week first. Climbing is split: "
+            "elevation_outdoor_m is real climbing (outdoor rides only) and "
+            "elevation_virtual_m is Zwift/indoor climbing, which is virtual. Never "
+            "present elevation_virtual_m as progress toward the 16,000 m tour goal; "
+            "only elevation_outdoor_m counts. Rides with no elevation data add 0."
         ),
         "input_schema": {
             "type": "object",
@@ -2841,6 +2846,7 @@ def _execute_garmin_tool(tool_name: str, tool_input: dict, uid: str, client) -> 
         power_zones = g.get_activity_power_in_timezones(activity_id)
         return {
             "activity_id": activity_id,
+            "indoor": gm._activity_indoor(detail),
             **gm._avg_hr_fields(summary),
             "max_hr_bpm": summary.get("maxHR"),
             "avg_power_w": summary.get("averagePower") or summary.get("avgPower"),
@@ -2941,6 +2947,7 @@ def _execute_garmin_tool(tool_name: str, tool_input: dict, uid: str, client) -> 
             return {
                 "activity_id": aid,
                 "type": a.get("activityType", {}).get("typeKey"),
+                "indoor": gm._activity_indoor(a),
                 "distance_km": round(a.get("distance", 0) / 1000, 2),
                 "duration_min": int(a.get("duration", 0) // 60),
                 "avg_hr_bpm": summary.get("averageHR"),

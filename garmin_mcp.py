@@ -209,6 +209,7 @@ def compare_dual_recordings(date: str | None = None) -> dict[str, Any]:
             "activity_id": aid,
             "name": (a.get("activityName") or "")[:100],
             "type": a.get("activityType", {}).get("typeKey"),
+            "indoor": _activity_indoor(a),
             "distance_km": round(a.get("distance", 0) / 1000, 2),
             "duration_min": int(a.get("duration", 0) // 60),
             "avg_hr_bpm": summary.get("averageHR"),
@@ -291,6 +292,7 @@ def get_activity_detail(activity_id: str) -> dict[str, Any]:
 
     return {
         "activity_id": activity_id,
+        "indoor": _activity_indoor(detail),
         **_avg_hr_fields(summary),
         "max_hr_bpm": summary.get("maxHR"),
         "avg_power_w": summary.get("averagePower") or summary.get("avgPower"),
@@ -396,6 +398,7 @@ def _collect_fit_rides(acts: list[dict], c) -> list[dict]:
                 "activity_id": aid,
                 "date": act.get("startTimeLocal", "")[:10],
                 "name": (act.get("activityName") or "")[:60],
+                "indoor": _activity_indoor(act),
                 "avg_cadence_rpm": cadence,
                 "avg_power_w": s.get("averagePower") or s.get("avgPower"),
                 "lr_balance": {
@@ -995,6 +998,11 @@ def get_hrv(days: int = 7) -> list[dict[str, Any]]:
 @mcp.tool()
 def get_weekly_trends(weeks: int = 8) -> list[dict[str, Any]]:
     """Return weekly cycling summary for the last N weeks.
+
+    Climbing is split: elevation_outdoor_m is real climbing (outdoor rides only) and
+    elevation_virtual_m is Zwift/indoor climbing, which is virtual. Never present
+    elevation_virtual_m as progress toward the 16,000 m tour goal; only
+    elevation_outdoor_m counts. A ride with no elevation data adds 0.
 
     Args:
         weeks: Number of weeks to look back (default 8, max 52).

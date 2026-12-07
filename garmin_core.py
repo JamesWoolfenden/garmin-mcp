@@ -89,6 +89,15 @@ def _dedup(activities: list[dict], prefer_power: bool = True) -> list[dict]:
 _CYCLING_TYPE_MARKERS = ("cycl", "bik", "bmx", "ride")
 
 
+def _elevation_gain_m(a: dict) -> float:
+    """An activity's elevationGain in metres; missing, non-numeric, negative or
+    non-finite values count as 0 (a sum must not be broken by, nor invent, data)."""
+    v = a.get("elevationGain")
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        return 0.0
+    return float(v) if v > 0 else 0.0
+
+
 def _weekly_ride_summary(week_start: date, acts: list[dict]) -> dict[str, Any]:
     """Summarise one Monday-to-Sunday week of already-deduplicated activities,
     counting only cycling (outdoor and Zwift). Shared by garmin_mcp.get_weekly_trends
@@ -102,6 +111,11 @@ def _weekly_ride_summary(week_start: date, acts: list[dict]) -> dict[str, Any]:
         )
     ]
     powers = [a["avgPower"] for a in rides if a.get("avgPower")]
+    # Climbing is split, never summed: Zwift/indoor elevation is virtual and must not
+    # count as real climbing (e.g. toward the 16,000 m tour goal). A missing elevation
+    # counts as 0 here; it is never estimated.
+    outdoor_m = sum(_elevation_gain_m(a) for a in rides if not _activity_indoor(a))
+    virtual_m = sum(_elevation_gain_m(a) for a in rides if _activity_indoor(a))
     return {
         "week_start": week_start.isoformat(),
         "week_end": (week_start + timedelta(days=6)).isoformat(),
@@ -109,6 +123,10 @@ def _weekly_ride_summary(week_start: date, acts: list[dict]) -> dict[str, Any]:
         "total_km": round(sum(a.get("distance", 0) for a in rides) / 1000, 1),
         "total_hours": round(sum(a.get("duration", 0) for a in rides) / 3600, 1),
         "avg_power_w": round(sum(powers) / len(powers), 1) if powers else None,
+        # Real climbing: outdoor rides only. This is the figure for tour progress.
+        "elevation_outdoor_m": round(outdoor_m),
+        # Virtual climbing: Zwift (virtual_ride) and indoor rides, kept separate.
+        "elevation_virtual_m": round(virtual_m),
     }
 
 
@@ -830,8 +848,10 @@ _PC_MAX_SPAN_S = 36 * 3600
 
 def _activity_indoor(a: dict) -> bool:
     """True for indoor rides: Zwift/virtual rides (Garmin typeKey `virtual_ride`) and
-    Garmin's own `indoor_cycling`."""
-    type_key = ((a.get("activityType") or {}).get("typeKey") or "").lower()
+    Garmin's own `indoor_cycling`. Reads `activityType` (activity lists) or
+    `activityTypeDTO` (the single-activity detail response)."""
+    t = a.get("activityType") or a.get("activityTypeDTO") or {}
+    type_key = (t.get("typeKey") or "").lower()
     return type_key == "virtual_ride" or type_key.startswith("indoor")
 
 
