@@ -328,7 +328,17 @@ def _verify_firebase_token(request: Request) -> tuple[str, str]:
         decoded = firebase_auth.verify_id_token(token)
     except Exception:
         raise HTTPException(status_code=401, detail="Invalid token")
-    return decoded["uid"], (decoded.get("email") or "").lower()
+    # Firebase lets anyone register email+password with an address they don't
+    # own, so the email in a token is only an identity when email_verified is
+    # exactly True (Google tokens always are). Strict `is not True`: a missing
+    # claim, a string or a number is not a verification. A token with no email
+    # at all (phone/anonymous) has no verified email either, so it is rejected
+    # too, even under ALLOW_OPEN_ACCESS. Distinct detail so the UI can show a
+    # "verify your email" screen instead of the access-denied one.
+    email = (decoded.get("email") or "").lower()
+    if decoded.get("email_verified") is not True or not email:
+        raise HTTPException(status_code=403, detail="Email not verified")
+    return decoded["uid"], email
 
 
 async def current_user(request: Request) -> str:

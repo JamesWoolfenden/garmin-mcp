@@ -6,7 +6,7 @@ import { logEntry, deleteFood, deleteActivity, getBalance, sendChat, getChatHist
 import { usePush } from "./hooks/usePush";
 import { RIDE_TYPES, RIDE_LENGTHS, RATING_COLOR, formatWindow, inWindow, loadRidePrefs, saveRidePrefs } from "./lib/ride";
 import { useAuth } from "./hooks/useAuth";
-import { signInWithGoogle, signInWithEmail, registerWithEmail, signOutUser } from "./firebase";
+import { signInWithGoogle, signInWithEmail, registerWithEmail, signOutUser, sendVerificationEmail, refreshEmailVerified } from "./firebase";
 import "./App.css";
 
 function BalanceBar({ kcalIn, kcalBurned, kcalTarget }) {
@@ -592,6 +592,82 @@ function AccessDenied() {
   );
 }
 
+const RESEND_COOLDOWN_S = 30;
+
+function VerifyEmail({ email, onVerified }) {
+  const [cooldown, setCooldown] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [notice, setNotice] = useState(null);
+  const [error, setError] = useState(null);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const t = setTimeout(() => setCooldown(c => c - 1), 1000);
+    return () => clearTimeout(t);
+  }, [cooldown]);
+
+  const handleResend = async () => {
+    setSending(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await sendVerificationEmail();
+      setNotice("Email sent. Check your inbox (and spam).");
+      setCooldown(RESEND_COOLDOWN_S);
+    } catch (err) {
+      if (err?.code === "auth/too-many-requests") {
+        setError("Too many requests. Wait a few minutes and try again.");
+        setCooldown(RESEND_COOLDOWN_S);
+      } else {
+        setError("Couldn't send the email. Try again.");
+      }
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleContinue = async () => {
+    setChecking(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const verified = await refreshEmailVerified();
+      if (verified) onVerified();
+      else setError("Not verified yet. Open the link in the email, then try again.");
+    } catch {
+      setError("Couldn't check your email status. Try again.");
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <div className="signin">
+      <h1 className="wordmark">fuel</h1>
+      <div style={{textAlign:"center",maxWidth:"280px"}}>
+        <p style={{fontSize:"18px",fontWeight:600,color:"var(--text)",marginBottom:"10px"}}>Verify your email</p>
+        <p style={{fontSize:"14px",color:"var(--muted)",lineHeight:1.6}}>
+          We sent a verification link to {email}. Open it, then come back here.
+        </p>
+        <button className="push-btn" style={{marginTop:"16px"}} disabled={checking} onClick={handleContinue}>
+          {checking ? "Checking…" : "I've verified, continue"}
+        </button>
+        <div style={{marginTop:"8px"}}>
+          <button className="push-btn" disabled={sending || cooldown > 0} onClick={handleResend}>
+            {cooldown > 0 ? `Resend email (${cooldown}s)` : sending ? "Sending…" : "Resend email"}
+          </button>
+        </div>
+        {notice && <p style={{fontSize:"13px",color:"var(--muted)",marginTop:"12px"}}>{notice}</p>}
+        {error && <p className="error-banner" style={{marginTop:"8px"}}>{error}</p>}
+      </div>
+      <button className="push-btn" onClick={() => { signOutUser(); window.location.reload(); }}>
+        Sign out
+      </button>
+    </div>
+  );
+}
+
 function SignIn() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1012,6 +1088,11 @@ function formatDate(iso) {
 export default function App() {
   const user = useAuth();
   const [accessDenied, setAccessDenied] = useState(false);
+  const [, setVerifiedTick] = useState(0); // Firebase mutates the user in place; this forces the re-render
+  const [serverUnverified, setServerUnverified] = useState(false); // API said 403 "Email not verified"
+  // Password accounts start unverified; the API refuses them (403), so don't call it.
+  // `=== false` so Google users and a user object without the field are unaffected.
+  const needsVerify = !!user && (user.emailVerified === false || serverUnverified);
   const [tab, setTab] = useState("food"); // food | chat
   const [viewDate, setViewDate] = useState(todayISO());
   const [input, setInput] = useState("");
@@ -1031,13 +1112,15 @@ export default function App() {
     } catch (e) {
       if (e.message === "ACCESS_DENIED") {
         setAccessDenied(true);
+      } else if (e.message === "EMAIL_NOT_VERIFIED") {
+        setServerUnverified(true); // e.g. a token minted before verification: refresh it on the verify screen
       } else {
         setError("Could not load data");
       }
     }
   }, []);
 
-  useEffect(() => { if (user) loadData(viewDate); }, [loadData, user, viewDate]);
+  useEffect(() => { if (user && !needsVerify) loadData(viewDate); }, [loadData, user, needsVerify, viewDate]);
 
   const shiftDate = (delta) => {
     const d = new Date(viewDate + "T12:00:00");
@@ -1088,6 +1171,7 @@ export default function App() {
   if (user === undefined) return <div className="app"><p style={{padding:"2rem"}}>Loading…</p></div>;
   if (accessDenied) return <AccessDenied />;
   if (user === null) return <SignIn />;
+  if (needsVerify) return <VerifyEmail email={user.email} onVerified={() => { setServerUnverified(false); setVerifiedTick(t => t + 1); }} />;
 
   return (
     <div className="app">

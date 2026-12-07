@@ -29,7 +29,7 @@ from fastapi import HTTPException
 
 email = sys.argv[3]
 m.firebase_auth = MagicMock()
-m.firebase_auth.verify_id_token.return_value = {"uid": "u1", "email": email}
+m.firebase_auth.verify_id_token.return_value = {"uid": "u1", "email": email, "email_verified": True}
 m.register_user = lambda uid, e: None
 m.get_user_for_mcp_key = lambda h: "u1"
 m.get_registered_email = lambda uid: email.lower()  # register_user stores lowercase

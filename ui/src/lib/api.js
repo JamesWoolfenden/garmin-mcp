@@ -15,6 +15,9 @@ async function req(path, opts = {}) {
     ...opts,
   });
   if (res.status === 403) {
+    // Unverified email is recoverable (verify, then retry): don't sign out.
+    const body = await res.text().catch(() => "");
+    if (body.includes("Email not verified")) throw new Error("EMAIL_NOT_VERIFIED");
     // Sign out and surface a clear message rather than leaving a broken state
     const { signOutUser } = await import("../firebase");
     await signOutUser();
