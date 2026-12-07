@@ -613,6 +613,25 @@ def test_route_returns_curve_with_zwift_ride_by_default(route):
     assert holder["g"].list_ranges == [("2026-06-10", "2026-12-06")]  # 2 x 90 days
 
 
+def test_route_uses_the_short_budget_so_first_results_arrive_quickly(route):
+    """The web route answers in ~15 s batches (not 30 s) so the UI shows partial
+    results early; the hosted MCP tool keeps the longer budget."""
+    client, holder, mp = route
+    _wire(holder, mp, {7501: const(210, 1300)}, [_act(7501, 3)])
+    seen = {}
+    real = m._compute_power_curve
+
+    def spy(*args, **kwargs):
+        seen["budget"] = kwargs.get("time_budget_s")
+        return real(*args, **kwargs)
+
+    mp.setattr(m, "_compute_power_curve", spy)
+    assert client.get("/power-curve").status_code == 200
+    assert seen["budget"] == m._POWER_CURVE_ROUTE_TIME_BUDGET_S
+    assert m._POWER_CURVE_ROUTE_TIME_BUDGET_S < m._POWER_CURVE_TIME_BUDGET_S
+    assert m._POWER_CURVE_DOWNLOADS_PER_HOUR >= 150  # a cold 90-day load is ~64 rides
+
+
 def test_route_works_under_the_api_prefix(route):
     client, holder, mp = route
     _wire(holder, mp, {7201: const(210, 1300)}, [_act(7201, 3)])

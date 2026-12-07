@@ -716,6 +716,10 @@ def _analyse_heart_rates(data: dict, d: str) -> dict[str, Any]:
     }
 
 
+HR_FALLBACK_MAX_HR = 190  # assumed max HR for the no-power load estimate
+HR_FALLBACK_THRESHOLD = 0.85  # share of heart-rate reserve ~ FTP effort
+
+
 def _training_load_series(
     acts: list[dict], today: date, days: int, ftp: int | None, resting_hr: int | None
 ) -> list[dict]:
@@ -747,11 +751,14 @@ def _training_load_series(
             intensity = avg_power / ftp
             load = duration_h * intensity**2 * 100
         elif avg_hr and resting_hr and avg_hr > resting_hr:
-            # HR-based fallback (TRIMP-lite) for activities with no power meter.
-            # Scaled so ~1.3x resting HR for an hour lands near 50, roughly matching
-            # the power-based formula's scale (threshold effort for an hour = 100).
-            intensity = (avg_hr - resting_hr) / resting_hr / 0.3
-            load = duration_h * intensity**2 * 50
+            # HR-based fallback for activities with no power meter: the share of
+            # heart-rate reserve used (an assumed max HR; the old formula divided by
+            # resting HR, so a normal 131 bpm ride at 51 rest scored ~1,400 an hour),
+            # scaled so the HR at threshold (HR_FALLBACK_THRESHOLD of reserve) for an
+            # hour is 100, the same scale as the power-based formula above.
+            reserve = (avg_hr - resting_hr) / max(HR_FALLBACK_MAX_HR - resting_hr, 1)
+            intensity = min(reserve / HR_FALLBACK_THRESHOLD, 1.2)
+            load = duration_h * intensity**2 * 100
         else:
             continue
         daily_load[d] += load
@@ -1374,3 +1381,583 @@ def courses_from(g, limit: int = 20) -> list[dict[str, Any]]:
         }
         for c in raw
     ]
+
+
+# â”€â”€ Periodised plan toward a target event â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+#
+# Deterministic, generic advice (no LLM): blocks are laid out backwards from the
+# A event, so every phase boundary is a function of "weeks to the event" (k, the
+# event's own Monday-to-Sunday week is k=0). That keeps phases and recovery weeks
+# stable from one call to the next while the weekly targets re-base on what the
+# rider actually did. Units match _training_load_series (load per day summed over
+# the week; ~45 per endurance hour at 0.65 x FTP, 100 for an hour at threshold).
+#
+# These replace the crude week thresholds in backend goal_context (base >= 19,
+# build >= 7, peak >= 3 weeks to go, which gave a 21-week plan only 3 base weeks and
+# leaves goal_context's one-line label as is for its existing callers).
+
+PLAN_TAPER_FACTORS = (0.50, 0.60)  # k=0 (event week) and k=1: -50% then -40% volume
+PLAN_TAPER_WEEKS = len(PLAN_TAPER_FACTORS)
+PLAN_PEAK_WEEKS = 4
+PLAN_BUILD_WEEKS = 10  # everything earlier than this is base
+PLAN_RECOVERY_EVERY = 4  # a recovery week when k % 4 == 3 (never inside the taper)
+PLAN_RECOVERY_FACTOR = 0.70  # about -30% load
+PLAN_RAMP_PCT = 0.08  # max week-on-week rise in load between non-recovery weeks
+PLAN_SHORT_RAMP_PCT = 0.05
+PLAN_SHORT_HORIZON_WEEKS = (
+    6  # fewer weeks than this: no base, gentler ramp, no recovery
+)
+PLAN_PEAK_MULTIPLE = 2.0  # peak weekly volume never above 2x the baseline ...
+PLAN_ABS_MAX_HOURS = 16.0  # ... nor above this, whatever the baseline
+PLAN_MAX_WEEKS = 52  # a longer horizon starts the plan 52 weeks out
+PLAN_LONG_RIDE_SHARE = 0.35
+PLAN_LONG_RIDE_MIN_H = 0.75
+PLAN_LONG_RIDE_MAX_H = 7.0
+PLAN_B2B_BUILD_WEEKS = 4  # back-to-back long days: last N build weeks ...
+PLAN_B2B_BUILD_DAYS = 2  # ... as 2 days,
+PLAN_B2B_PEAK_DAYS = 3  # and every non-recovery peak week as 3 days
+PLAN_B2B_SHARE = 0.75  # the block holds at most this share of the week's hours
+PLAN_B2B_MIN_WEEK_H = 4.0
+PLAN_BASELINE_WEEKS = 4
+PLAN_MIN_ACTIVE_BASELINE_WEEKS = 2
+PLAN_DEFAULT_BASELINE_HOURS = 3.0  # conservative start when there is no history
+PLAN_MIN_BASELINE_HOURS = 2.0
+PLAN_DEFAULT_LOAD_PER_HOUR = 45.0
+PLAN_LOAD_PER_HOUR_RANGE = (25.0, 80.0)
+PLAN_B_EVENT_FACTORS = {
+    "B": (0.85, 0.65),
+    "C": (1.0, 0.85),
+}  # (week before, event week)
+PLAN_ON_TRACK_LOW = 0.85  # actual/target load in [0.85, 1.15] is on track
+PLAN_ON_TRACK_HIGH = 1.15
+PLAN_MISSED_BELOW = 0.60
+PLAN_MISSED_WEEKS = 2  # this many recent weeks all under 60% of target flags adjust
+PLAN_TSB_BACK_OFF = -25.0
+PLAN_EVAL_WEEKS = 3  # completed weeks compared with the plan
+PLAN_HISTORY_DAYS = 100  # activity window the backend/local tool fetches
+PLAN_MAX_EVENTS = 10
+
+PLAN_ASSUMPTIONS = [
+    "Generic advice from a fixed formula, not coaching: it does not know your health, "
+    "work, injuries or how you respond to training. Adjust it to your life.",
+    "Load units are estimates from each ride's average power against your FTP (or "
+    "average heart rate against resting HR when there is no power), not exact TSS. "
+    "Indoor sessions before power data existed are HR-based estimates, so earlier "
+    "weeks can read low or high.",
+    "Weekly hours are your cycling and running time. Hours and load targets scale "
+    "from your own recent weeks; the plan never asks for more than about "
+    f"{PLAN_RAMP_PCT:.0%} more load a week, and never above "
+    f"{PLAN_PEAK_MULTIPLE:g}x your recent volume or {PLAN_ABS_MAX_HOURS:g} h a week.",
+    "Every 4th week is a recovery week and the last 2 weeks taper volume (keep some "
+    "short, sharp efforts). Rest-day and recovery guidance is general, not medical "
+    "advice: take extra rest if you are ill, injured or unusually tired.",
+    "Back-to-back long days build tolerance for a multi-day event. Tour days are "
+    "probably longer than any training day here, so they are a floor, not a rehearsal.",
+    "Climbing progress counts outdoor climbing only; Zwift and other indoor "
+    "(virtual) elevation never counts toward an event climbing goal.",
+]
+
+
+def _week_monday(d: date) -> date:
+    return d - timedelta(days=d.weekday())
+
+
+def plan_phase(k: int) -> str:
+    """Block for a week k weeks before the event week (k=0 is the event's week)."""
+    if k < PLAN_TAPER_WEEKS:
+        return "taper"
+    if k < PLAN_TAPER_WEEKS + PLAN_PEAK_WEEKS:
+        return "peak"
+    if k < PLAN_TAPER_WEEKS + PLAN_PEAK_WEEKS + PLAN_BUILD_WEEKS:
+        return "build"
+    return "base"
+
+
+_PLAN_PHASE_NOTES = {
+    "base": "Aerobic volume and consistency: mostly easy endurance, one steady longer ride.",
+    "build": "Raise volume and add sustained efforts and climbing; the long ride grows.",
+    "peak": "Event-specific long days and back-to-back riding; rehearse fuelling.",
+    "taper": "Cut volume, keep a few short sharp efforts, sleep and fuel to full.",
+}
+
+
+def _is_load_activity(a: dict) -> bool:
+    type_key = ((a.get("activityType") or {}).get("typeKey") or "").lower()
+    return any(m in type_key for m in ("cycling", "biking", "running", "ride"))
+
+
+def _week_actuals(
+    week_start: date, acts: list[dict], daily_load: dict[str, float]
+) -> dict[str, Any]:
+    """One Monday-to-Sunday week of what the rider actually did: hours and load (the
+    same activities and units as _training_load_series) and outdoor climbing."""
+    days = {(week_start + timedelta(days=i)).isoformat() for i in range(7)}
+    in_week = [a for a in acts if _start_str(a)[:10] in days]
+    load_acts = [a for a in in_week if _is_load_activity(a)]
+    hours = sum(_seconds(a.get("duration")) for a in load_acts) / 3600
+    load = sum(daily_load.get(d, 0.0) for d in days)
+    return {
+        "week_start": week_start.isoformat(),
+        "hours": round(hours, 2),
+        "load": round(load, 1),
+        "outdoor_climbing_m": _weekly_ride_summary(week_start, in_week)[
+            "elevation_outdoor_m"
+        ],
+        "active": bool(load_acts),
+        # indoor rides with no power: their load is an HR-based estimate
+        "hr_only_indoor_rides": sum(
+            1 for a in load_acts if _activity_indoor(a) and not a.get("avgPower")
+        ),
+    }
+
+
+def plan_baseline(weeks: list[dict]) -> dict[str, Any]:
+    """Baseline weekly volume from the last complete weeks (oldest first), from real
+    data where there is enough of it, otherwise conservative defaults (and says so)."""
+    weeks = weeks[-PLAN_BASELINE_WEEKS:]
+    n = len(weeks)
+    active = sum(1 for w in weeks if w.get("active"))
+    notes: list[str] = []
+    hours = sum(w.get("hours", 0.0) for w in weeks) / n if n else 0.0
+    load = sum(w.get("load", 0.0) for w in weeks) / n if n else 0.0
+    if active < PLAN_MIN_ACTIVE_BASELINE_WEEKS or hours <= 0:
+        source = "default"
+        hours = PLAN_DEFAULT_BASELINE_HOURS
+        load_per_hour = PLAN_DEFAULT_LOAD_PER_HOUR
+        notes.append(
+            f"Little recent data ({active} of the last {max(n, PLAN_BASELINE_WEEKS)} "
+            f"weeks had rides): starting from a conservative default of "
+            f"{PLAN_DEFAULT_BASELINE_HOURS:g} h a week."
+        )
+    else:
+        source = "actual"
+        if hours < PLAN_MIN_BASELINE_HOURS:
+            notes.append(
+                f"Recent volume ({hours:.1f} h a week) is below the "
+                f"{PLAN_MIN_BASELINE_HOURS:g} h floor, so the plan starts from the floor."
+            )
+            hours = PLAN_MIN_BASELINE_HOURS
+        load_per_hour = (
+            load / (sum(w.get("hours", 0.0) for w in weeks) / n) if load else 0
+        )
+        lo, hi = PLAN_LOAD_PER_HOUR_RANGE
+        if load_per_hour <= 0:
+            load_per_hour = PLAN_DEFAULT_LOAD_PER_HOUR
+            notes.append("No load could be estimated: using a typical load per hour.")
+        elif not lo <= load_per_hour <= hi:
+            load_per_hour = min(max(load_per_hour, lo), hi)
+            notes.append(
+                "Your load per hour was outside a typical range, so it was clamped "
+                f"to {load_per_hour:.0f}."
+            )
+    hr_only = sum(w.get("hr_only_indoor_rides", 0) for w in weeks)
+    if hr_only:
+        notes.append(
+            f"{hr_only} indoor ride(s) in the baseline have no power data; their "
+            "load is an HR-based estimate."
+        )
+    return {
+        "source": source,
+        "weeks_used": n,
+        "active_weeks": active,
+        "hours_per_week": round(hours, 1),
+        "load_per_week": round(hours * load_per_hour),
+        "load_per_hour": round(load_per_hour, 1),
+        "notes": notes,
+    }
+
+
+def _normalise_baseline(baseline: dict | None) -> dict[str, Any]:
+    b = dict(baseline or {})
+    if b.get("hours_per_week") and b.get("load_per_hour"):
+        return b
+    return plan_baseline([])
+
+
+def _pick_a_event(events: list[dict], today: date):
+    """The A event to plan toward: the soonest upcoming one, else the soonest overall
+    (so a past A event is reported as passed). None without any A event."""
+    a_events = []
+    for e in events:
+        if str(e.get("priority", "")).upper() != "A":
+            continue
+        try:
+            a_events.append((date.fromisoformat(e["date"]), e))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not a_events:
+        return None
+    a_events.sort(key=lambda x: x[0])
+    future = [x for x in a_events if x[0] >= today]
+    return future[0] if future else a_events[-1]
+
+
+def build_training_plan(
+    today: date,
+    events: list[dict],
+    baseline: dict | None,
+    adjust: dict | None = None,
+) -> dict[str, Any]:
+    """Pure plan generator. `events` are dicts with name, date (YYYY-MM-DD) and
+    priority A/B/C; `baseline` comes from plan_baseline; `adjust` may carry
+    recover_first_week (True) when form says to back off. Deterministic."""
+    picked = _pick_a_event(events or [], today)
+    out: dict[str, Any] = {
+        "as_of": today.isoformat(),
+        "assumptions": list(PLAN_ASSUMPTIONS),
+        "weeks": [],
+        "back_to_back_weeks": [],
+        "events_in_plan": [],
+        "notes": [],
+    }
+    if picked is None:
+        out.update(
+            status="no_event",
+            event=None,
+            message="No A (main) target event is set, so there is no plan. Add one "
+            "with its date (for example POST /events) and ask again.",
+        )
+        return out
+    event_date, event = picked
+    out["event"] = {
+        "name": event.get("name"),
+        "date": event_date.isoformat(),
+        "priority": "A",
+    }
+    if event_date < today:
+        out.update(
+            status="event_passed",
+            message=f"The A event '{event.get('name')}' was on {event_date.isoformat()}"
+            ", which has passed, so there is no plan. Add a new A event to plan again.",
+        )
+        return out
+
+    base = _normalise_baseline(baseline)
+    out["baseline"] = base
+    event_monday = _week_monday(event_date)
+    k_now = (event_monday - _week_monday(today)).days // 7
+    k_start = min(k_now, PLAN_MAX_WEEKS - 1)
+    n_weeks = k_start + 1
+    short = k_now + 1 < PLAN_SHORT_HORIZON_WEEKS
+    ramp = PLAN_SHORT_RAMP_PCT if short else PLAN_RAMP_PCT
+    cap = max(
+        base["hours_per_week"],
+        min(base["hours_per_week"] * PLAN_PEAK_MULTIPLE, PLAN_ABS_MAX_HOURS),
+    )
+    lph = base["load_per_hour"]
+
+    # B/C events that fall inside the plan before the A event
+    inside: dict[int, list[tuple[str, str]]] = {}
+    for e in events or []:
+        pr = str(e.get("priority", "")).upper()
+        if pr not in PLAN_B_EVENT_FACTORS:
+            continue
+        try:
+            d = date.fromisoformat(e["date"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        k = (event_monday - _week_monday(d)).days // 7
+        if d < today or d >= event_date or k < 1 or k > k_start:
+            out["notes"].append(
+                f"{pr} event '{e.get('name')}' ({e.get('date')}) is outside the "
+                "plan window and was left out."
+            )
+            continue
+        inside.setdefault(k, []).append((pr, str(e.get("name"))))
+        out["events_in_plan"].append(
+            {
+                "name": e.get("name"),
+                "date": d.isoformat(),
+                "priority": pr,
+                "week_start": (event_monday - timedelta(weeks=k)).isoformat(),
+                "weeks_to_event": k,
+            }
+        )
+
+    level = base["hours_per_week"]
+    peak_level = level
+    first = True
+    for k in range(k_start, -1, -1):
+        phase = plan_phase(k)
+        recovery = (
+            not short
+            and phase != "taper"
+            and k % PLAN_RECOVERY_EVERY == PLAN_RECOVERY_EVERY - 1
+        )
+        if phase == "taper":
+            hours = peak_level * PLAN_TAPER_FACTORS[k]
+        else:
+            if not first:
+                level = min(level * (1 + ramp), cap)
+            peak_level = max(peak_level, level)
+            hours = level * PLAN_RECOVERY_FACTOR if recovery else level
+        note = _PLAN_PHASE_NOTES[phase]
+        if first and adjust and adjust.get("recover_first_week") and phase != "taper":
+            hours = min(hours, level * PLAN_RECOVERY_FACTOR)
+            recovery = True
+            note = "Recovery: form is low, so this week is cut by about 30%."
+        elif recovery:
+            note = "Recovery week: about 30% less load, keep it easy."
+        names = []
+        # B/C: the week before gets a mini-taper, the event week a race-week cut
+        for kk, idx in ((k, 1), (k - 1, 0)):
+            for pr, name in inside.get(kk, []):
+                factor = PLAN_B_EVENT_FACTORS[pr][idx]
+                if factor < 1.0:
+                    if not recovery and phase != "taper":  # already lighter
+                        hours *= factor
+                    names.append(
+                        f"{pr}: {name}" if idx == 1 else f"before {pr}: {name}"
+                    )
+        if names:
+            note += " Event adjustment: " + "; ".join(names) + "."
+        first = False
+        week_start = event_monday - timedelta(weeks=k)
+        long_h = min(
+            PLAN_LONG_RIDE_MAX_H,
+            max(PLAN_LONG_RIDE_MIN_H, hours * PLAN_LONG_RIDE_SHARE),
+            hours * 0.5,
+        )
+        b2b = None
+        has_event = bool(inside.get(k))
+        if not recovery and not has_event and hours >= PLAN_B2B_MIN_WEEK_H:
+            days = 0
+            if phase == "peak":
+                days = PLAN_B2B_PEAK_DAYS
+            elif phase == "build" and k < (
+                PLAN_TAPER_WEEKS + PLAN_PEAK_WEEKS + PLAN_B2B_BUILD_WEEKS
+            ):
+                days = PLAN_B2B_BUILD_DAYS
+            if days:
+                b2b = {
+                    "days": days,
+                    "hours_per_day": round(
+                        min(long_h, hours * PLAN_B2B_SHARE / days), 1
+                    ),
+                }
+        hours = max(0.0, hours)
+        week = {
+            "week_start": week_start.isoformat(),
+            "week_end": (week_start + timedelta(days=6)).isoformat(),
+            "weeks_to_event": k,
+            "phase": phase,
+            "recovery": recovery,
+            "target_hours": round(hours, 1),
+            "target_load": round(hours * lph),
+            "long_ride_hours": round(long_h, 1),
+            "back_to_back": b2b,
+            "events": names,
+            "note": note,
+        }
+        out["weeks"].append(week)
+        if b2b:
+            out["back_to_back_weeks"].append({"week_start": week["week_start"], **b2b})
+
+    if k_now > k_start:
+        out["notes"].append(
+            f"The event is {k_now} weeks away; the plan starts "
+            f"{out['weeks'][0]['week_start']} ({n_weeks} weeks out). Until then keep "
+            "riding consistently at your usual volume."
+        )
+    if short:
+        out["notes"].append(
+            f"Short horizon ({k_now + 1} weeks to the event week): no base block, a "
+            "gentler ramp and no recovery week. Expect a modest plan."
+        )
+    out["notes"].extend(base["notes"])
+    peak_week = max(
+        out["weeks"], key=lambda w: (w["target_load"], -w["weeks_to_event"])
+    )
+    out["status"] = "ok"
+    out["weeks_to_event"] = (event_date - today).days // 7
+    out["summary"] = {
+        "weeks": n_weeks,
+        "phase_weeks": {
+            p: sum(1 for w in out["weeks"] if w["phase"] == p)
+            for p in ("base", "build", "peak", "taper")
+        },
+        "peak_week_start": peak_week["week_start"],
+        "peak_week_hours": peak_week["target_hours"],
+        "peak_week_load": peak_week["target_load"],
+        "peak_vs_baseline": round(
+            peak_week["target_hours"] / base["hours_per_week"], 2
+        ),
+    }
+    out["message"] = (
+        f"{n_weeks}-week plan toward '{out['event']['name']}' on "
+        f"{event_date.isoformat()}: peaks at {peak_week['target_hours']} h "
+        f"(load {peak_week['target_load']}) from a {base['hours_per_week']} h baseline."
+    )
+    return out
+
+
+def plan_week_status(
+    actual_load: float, target_load: float
+) -> tuple[str, float | None]:
+    """(status, actual/target) for a finished week by load: on_track, behind, ahead."""
+    if target_load <= 0:
+        return "on_track", None
+    ratio = actual_load / target_load
+    if ratio < PLAN_ON_TRACK_LOW:
+        return "behind", round(ratio, 2)
+    if ratio > PLAN_ON_TRACK_HIGH:
+        return "ahead", round(ratio, 2)
+    return "on_track", round(ratio, 2)
+
+
+def training_plan_report(
+    today: date,
+    events: list[dict],
+    acts: list[dict],
+    ftp: int | None,
+    resting_hr: int | None,
+) -> dict[str, Any]:
+    """Plan, plus plan versus actual, from already-fetched activities covering
+    PLAN_HISTORY_DAYS. Pure and deterministic. The plan is re-based on the rider's
+    actual recent weeks on every call; each finished week is compared with what the
+    plan said for it when it started (rebuilt from the baseline of the 4 weeks
+    before it), so nothing has to be stored."""
+    acts = [a for a in acts if isinstance(a, dict)]
+    series = _training_load_series(acts, today, PLAN_HISTORY_DAYS, ftp, resting_hr)
+    daily = {s["date"]: s["load"] for s in series}
+    tsb = series[-1]["tsb"]
+    this_monday = _week_monday(today)
+    n_back = PLAN_EVAL_WEEKS + PLAN_BASELINE_WEEKS
+    actual = [
+        _week_actuals(this_monday - timedelta(weeks=i), acts, daily)
+        for i in range(n_back, -1, -1)
+    ]  # oldest first; last item is the current (partial) week
+    complete = actual[:-1]
+    current = actual[-1]
+
+    def baseline_before(idx: int, weeks: int = PLAN_BASELINE_WEEKS):
+        return plan_baseline(actual[max(0, idx - weeks) : idx])
+
+    # finished weeks against the plan as it stood when each began
+    recent = []
+    for idx in range(len(actual) - 1 - PLAN_EVAL_WEEKS, len(actual) - 1):
+        ws = date.fromisoformat(actual[idx]["week_start"])
+        base_w = baseline_before(idx)
+        old = build_training_plan(ws, events, base_w)
+        if old["status"] != "ok" or old["weeks"][0]["week_start"] != ws.isoformat():
+            continue
+        t = old["weeks"][0]
+        status, ratio = plan_week_status(actual[idx]["load"], t["target_load"])
+        recent.append(
+            {
+                "week_start": ws.isoformat(),
+                "phase": t["phase"],
+                "target_hours": t["target_hours"],
+                "target_load": t["target_load"],
+                "actual_hours": actual[idx]["hours"],
+                "actual_load": actual[idx]["load"],
+                "outdoor_climbing_m": actual[idx]["outdoor_climbing_m"],
+                "ratio": ratio,
+                "status": status,
+                "baseline_source": base_w["source"],
+            }
+        )
+
+    reasons: list[str] = []
+    actions: list[str] = []
+    adjust: dict[str, Any] = {}
+    baseline = baseline_before(len(actual) - 1)
+    measured = [r for r in recent if r["baseline_source"] == "actual"]
+    last_n = measured[-PLAN_MISSED_WEEKS:]
+    if len(last_n) == PLAN_MISSED_WEEKS and all(
+        r["ratio"] is not None and r["ratio"] < PLAN_MISSED_BELOW for r in last_n
+    ):
+        reasons.append(
+            f"The last {PLAN_MISSED_WEEKS} weeks were under {PLAN_MISSED_BELOW:.0%} "
+            "of the plan."
+        )
+        actions.append(
+            "Re-based the plan on your last "
+            f"{PLAN_MISSED_WEEKS} weeks of actual riding; missed load is not made up."
+        )
+        baseline = baseline_before(len(actual) - 1, PLAN_MISSED_WEEKS)
+    if tsb < PLAN_TSB_BACK_OFF:
+        reasons.append(
+            f"Form (TSB) is {tsb}, below {PLAN_TSB_BACK_OFF:g}: you are carrying a lot "
+            "of fatigue."
+        )
+        actions.append("This week is cut to a recovery week (about 30% less load).")
+        adjust["recover_first_week"] = True
+    plan = build_training_plan(today, events, baseline, adjust or None)
+
+    out = dict(plan)
+    out["progress"] = {
+        "form_tsb": tsb,
+        "recent_weeks": recent,
+        "current_week": None,
+        "adjust": bool(reasons),
+        "adjust_reasons": reasons,
+        "adjust_actions": actions,
+        "outdoor_climbing_m_last_weeks": sum(
+            w["outdoor_climbing_m"] for w in complete[-8:]
+        ),
+        "climbing_note": "Outdoor climbing only; Zwift/indoor elevation never counts "
+        "toward the event climbing goal.",
+    }
+    if (
+        plan["status"] == "ok"
+        and plan["weeks"][0]["week_start"] == this_monday.isoformat()
+    ):
+        t = plan["weeks"][0]
+        days_elapsed = today.weekday()  # full days before today
+        expected = t["target_load"] * days_elapsed / 7
+        so_far = current["load"]
+        if expected < 0.1 * t["target_load"]:
+            status = "on_track"  # too early in the week to call
+        else:
+            status, _ = plan_week_status(so_far, expected)
+        out["progress"]["current_week"] = {
+            "week_start": t["week_start"],
+            "phase": t["phase"],
+            "target_hours": t["target_hours"],
+            "target_load": t["target_load"],
+            "actual_hours_so_far": current["hours"],
+            "actual_load_so_far": current["load"],
+            "outdoor_climbing_m_so_far": current["outdoor_climbing_m"],
+            "load_remaining": max(0, round(t["target_load"] - so_far)),
+            "days_left": 6 - days_elapsed,
+            "status": status,
+            "status_basis": "load so far against the share of the week elapsed "
+            "(days before today)",
+        }
+    if reasons:
+        out["message"] += " Adjusted: " + " ".join(reasons)
+    return out
+
+
+def compact_training_plan(
+    report: dict[str, Any], max_weeks: int = 30
+) -> dict[str, Any]:
+    """The plan report trimmed to a few KB for a model: weeks as short dicts."""
+    weeks = report.get("weeks") or []
+    out = {k: v for k, v in report.items() if k not in ("weeks", "assumptions")}
+    out["weeks"] = [
+        {
+            "w": w["week_start"],
+            "k": w["weeks_to_event"],
+            "phase": w["phase"] + (" (recovery)" if w["recovery"] else ""),
+            "h": w["target_hours"],
+            "load": w["target_load"],
+            "long_h": w["long_ride_hours"],
+            **(
+                {
+                    "b2b": f"{w['back_to_back']['days']}x{w['back_to_back']['hours_per_day']}h"
+                }
+                if w["back_to_back"]
+                else {}
+            ),
+        }
+        for w in weeks[:max_weeks]
+    ]
+    if len(weeks) > max_weeks:
+        out["weeks_truncated"] = len(weeks) - max_weeks
+    if "baseline" in out:
+        out["baseline"] = {k: v for k, v in out["baseline"].items() if k != "notes"}
+    out["notes"] = (report.get("notes") or [])[:6]
+    out["assumptions"] = list(report.get("assumptions") or [])
+    return out

@@ -63,7 +63,7 @@ def _call(name, args=None):
 
 def test_stdio_tools_registered():
     # public API (list_tools is async), not the private _tool_manager
-    assert len(asyncio.run(garmin_mcp.mcp.list_tools())) == 20
+    assert len(asyncio.run(garmin_mcp.mcp.list_tools())) == 21
 
 
 def test_stdio_server_serves_and_surfaces_tool_error_text(tmp_path, monkeypatch):
@@ -122,12 +122,23 @@ def test_backend_authenticated_call_reaches_tool_with_the_right_uid(web, monkeyp
         "/mcp/", headers=h, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
     )
     assert "get_today_stats" in listed.text and "get_sedentary_analysis" in listed.text
-    assert "get_power_curve" in listed.text
+    assert "get_power_curve" in listed.text and "get_training_plan" in listed.text
     assert "ctx" not in listed.text, "Context param leaked into the tool schema"
     r = c.post("/mcp/", headers=h, json=_call("get_today_stats"))
     assert r.status_code == 200 and '"isError":true' not in r.text, r.text
     assert "4321" in r.text
     assert seen == ["u-auth"]
+
+
+def test_backend_training_plan_tool_runs_for_the_calling_user(web, monkeypatch):
+    main, c = web
+    h = _user(main, "u-plan", "plan@example.com", "key-plan")
+    assert c.post("/mcp/", headers=h, json=INIT).status_code == 200
+    # no event and no profile goal: a plain message, and no Garmin login
+    monkeypatch.setattr(main, "GarminSession", lambda uid: pytest.fail("no login"))
+    r = c.post("/mcp/", headers=h, json=_call("get_training_plan"))
+    assert r.status_code == 200 and '"isError":true' not in r.text, r.text
+    assert "no_event" in r.text and "assumptions" in r.text
 
 
 def test_backend_serves_exactly_mcp_without_redirect(web):

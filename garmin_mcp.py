@@ -22,6 +22,7 @@ from garmin_core import (  # noqa: F401  (re-exported: tests and tools use these
     POWER_CURVE_INDOOR_CHOICES,
     POWER_CURVE_MAX_DAYS,
     POWER_CURVE_MIN_DAYS,
+    PLAN_HISTORY_DAYS,
     TYPE_PREF,
     _activity_indoor,
     _analyse_heart_rates,
@@ -34,11 +35,13 @@ from garmin_core import (  # noqa: F401  (re-exported: tests and tools use these
     _weather_code_desc,
     _weekly_ride_summary,
     _wind_dir,
+    compact_training_plan,
     courses_from,
     garmin_ftp_from,
     get_weather as _get_weather,
     latest_weight_kg_from,
     power_curve_report,
+    training_plan_report,
 )
 
 # Resolve and normalise the token directory (expanduser handles ~, resolve normalises)
@@ -1136,6 +1139,59 @@ def get_training_load(days: int = 42) -> dict[str, Any]:
 
     series = _training_load_series(acts, today, days, ftp, resting_hr)
     return _training_load_result(series)
+
+
+@mcp.tool()
+def get_training_plan(
+    event_name: str = "Target event", event_date: str = ""
+) -> dict[str, Any]:
+    """Return a periodised training plan toward your main (A) event, plus plan versus actual.
+
+    Lays out base, build, peak and taper blocks backwards from the event date with weekly
+    hours and load targets (same estimated load units as get_training_load), a long-ride
+    target, a recovery week every 4th week, a capped ramp (about +8% a week), a two-week
+    taper and back-to-back long days in the last build and peak weeks. The starting point
+    is your own last 4 complete weeks (conservative defaults, and a note, when there is
+    little data). It also compares finished weeks and the current week so far with the
+    plan (on_track, behind, ahead) and flags `adjust` when form (TSB) is below -25 or the
+    last 2 weeks were under 60% of plan, re-basing the plan on what you actually did.
+
+    Generic advice from a fixed formula, not coaching: read the `assumptions`. Indoor
+    sessions before power data existed are HR-based estimates. Only outdoor climbing is
+    counted; Zwift/indoor (virtual) elevation never is. The local server has no stored
+    events, so give the event here.
+
+    Args:
+        event_name: Name of the event, e.g. "London to Barcelona".
+        event_date: Event date, YYYY-MM-DD. Without it there is no plan.
+    """
+    today = date.today()
+    events: list[dict[str, Any]] = []
+    if event_date:
+        try:
+            date.fromisoformat(event_date)
+        except ValueError:
+            raise ToolError("event_date must be YYYY-MM-DD")
+        events.append({"name": event_name[:120], "date": event_date, "priority": "A"})
+    acts: list[dict] = []
+    ftp = resting_hr = None
+    picked = events and date.fromisoformat(event_date) >= today
+    if picked:
+        c = client()
+        start = today - timedelta(days=PLAN_HISTORY_DAYS - 1)
+        acts = _dedup(c.get_activities_by_date(start.isoformat(), today.isoformat()))
+        ftp_data = c.get_cycling_ftp()
+        if isinstance(ftp_data, dict):
+            ftp = ftp_data.get("functionalThresholdPower")
+        elif isinstance(ftp_data, list) and ftp_data:
+            ftp = ftp_data[0].get("functionalThresholdPower")
+        try:
+            resting_hr = c.get_stats(today.isoformat()).get("restingHeartRate")
+        except Exception:
+            pass
+    return compact_training_plan(
+        training_plan_report(today, events, acts, ftp, resting_hr)
+    )
 
 
 # Per-ride best efforts for this process (the local server has no database): a ride's

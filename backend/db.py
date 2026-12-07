@@ -171,6 +171,22 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             computed_at  TEXT NOT NULL,
             PRIMARY KEY (user_id, activity_id)
         );
+
+        -- Target events for the periodised plan (priority A = the one main event).
+        CREATE TABLE IF NOT EXISTS target_events (
+            id          TEXT PRIMARY KEY,
+            user_id     TEXT NOT NULL,
+            name        TEXT NOT NULL,
+            date        TEXT NOT NULL,
+            priority    TEXT NOT NULL CHECK (priority IN ('A', 'B', 'C')),
+            created_at  TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS target_events_user_date
+            ON target_events(user_id, date);
+        -- At most one A event per user, enforced by the database so two racing
+        -- requests cannot both add one.
+        CREATE UNIQUE INDEX IF NOT EXISTS target_events_one_a
+            ON target_events(user_id) WHERE priority = 'A';
     """)
     for migration in [
         "ALTER TABLE food_entries ADD COLUMN macros_json TEXT",
@@ -535,6 +551,55 @@ def delete_manual_activity(entry_id: str, user_id: str) -> None:
     get_db().execute(
         "DELETE FROM manual_activities WHERE id=? AND user_id=?", (entry_id, user_id)
     )
+    get_db().commit()
+
+
+# ── Target events ─────────────────────────────────────────────────────────────
+
+
+def list_target_events(user_id: str) -> list[dict]:
+    rows = (
+        get_db()
+        .execute(
+            "SELECT id, name, date, priority, created_at FROM target_events "
+            "WHERE user_id=? ORDER BY date, created_at",
+            (user_id,),
+        )
+        .fetchall()
+    )
+    return [dict(r) for r in rows]
+
+
+def insert_target_event(entry: dict, max_events: int) -> str:
+    """Insert atomically. Returns "ok", "limit" (the user already has max_events) or
+    "a_exists" (they already have an A event; only one is allowed)."""
+    conn = get_db()
+    try:
+        cur = conn.execute(
+            "INSERT INTO target_events (id, user_id, name, date, priority, created_at) "
+            "SELECT :id, :user_id, :name, :date, :priority, :created_at "
+            "WHERE (SELECT COUNT(*) FROM target_events WHERE user_id = :user_id) "
+            "< :max_events",
+            {**entry, "max_events": max_events},
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
+        return "a_exists"
+    return "ok" if cur.rowcount else "limit"
+
+
+def delete_target_event(event_id: str, user_id: str) -> bool:
+    """Delete one of the user's events; False when there is no such event for them."""
+    cur = get_db().execute(
+        "DELETE FROM target_events WHERE id=? AND user_id=?", (event_id, user_id)
+    )
+    get_db().commit()
+    return cur.rowcount > 0
+
+
+def delete_all_target_events(user_id: str) -> None:
+    get_db().execute("DELETE FROM target_events WHERE user_id=?", (user_id,))
     get_db().commit()
 
 

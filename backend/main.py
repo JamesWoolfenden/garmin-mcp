@@ -45,6 +45,7 @@ from db import (
     create_access_request,
     create_upload_token,
     delete_access_request,
+    delete_all_target_events,
     delete_food_entry,
     delete_manual_activity,
     delete_push_subscription,
@@ -52,6 +53,7 @@ from db import (
     delete_mcp_api_keys,
     delete_power_curve_cache,
     delete_registered_user,
+    delete_target_event,
     get_all_subscribed_users,
     get_food_entries,
     get_manual_activities,
@@ -62,8 +64,10 @@ from db import (
     get_user_for_mcp_key,
     insert_food_entry,
     insert_manual_activity,
+    insert_target_event,
     list_access_requests,
     list_registered_users,
+    list_target_events,
     load_chat_history,
     put_power_curve_cache,
     register_user,
@@ -834,6 +838,77 @@ def _compute_training_load(g, today: date, days: int = 42) -> dict[str, Any]:
     return gm._training_load_result(series)
 
 
+def _effective_events(uid: str, profile: dict | None = None) -> list[dict]:
+    """The user's target events. With no stored A event, a valid profile goal
+    (goal_name + goal_date) stands in as the A event (read-only, source
+    "profile_goal"), so existing users get a plan without any data migration."""
+    events = [dict(e, source="events") for e in list_target_events(uid)]
+    if any(e["priority"] == "A" for e in events):
+        return events
+    profile = get_profile(uid) if profile is None else profile
+    name = (profile.get("goal_name") or "").strip()
+    raw_date = profile.get("goal_date") or ""
+    try:
+        date.fromisoformat(raw_date)
+    except ValueError:
+        return events
+    if name:
+        events.append(
+            {
+                "id": None,
+                "name": name,
+                "date": raw_date,
+                "priority": "A",
+                "source": "profile_goal",
+            }
+        )
+    return events
+
+
+def _plan_needs_garmin(events: list[dict], today: date) -> bool:
+    import garmin_core as gm
+
+    picked = gm._pick_a_event(events, today)
+    return picked is not None and picked[0] >= today
+
+
+def _compute_training_plan(g, today: date, events: list[dict]) -> dict[str, Any]:
+    """Periodised plan toward the A event with plan-versus-actual, using the caller's
+    already-open Garmin session. One activity listing (the PLAN_HISTORY_DAYS window the
+    chat's training load already uses), the FTP and resting HR; no FIT downloads.
+    Nothing is fetched when there is no upcoming A event."""
+    import garmin_core as gm
+
+    picked = gm._pick_a_event(events, today)
+    acts: list[dict] = []
+    ftp = resting_hr = None
+    if picked is not None and picked[0] >= today:
+        start = today - timedelta(days=gm.PLAN_HISTORY_DAYS - 1)
+        acts = gm._dedup(g.get_activities_by_date(start.isoformat(), today.isoformat()))
+        try:
+            ftp_data = g.get_cycling_ftp()
+            if isinstance(ftp_data, dict):
+                ftp = ftp_data.get("functionalThresholdPower")
+            elif isinstance(ftp_data, list) and ftp_data:
+                ftp = ftp_data[0].get("functionalThresholdPower")
+        except Exception:
+            logger.warning("plan: FTP unavailable", exc_info=True)
+        try:
+            resting_hr = g.get_stats(today.isoformat()).get("restingHeartRate")
+        except Exception:
+            pass
+    report = gm.training_plan_report(today, events, acts, ftp, resting_hr)
+    if picked is not None:
+        source = picked[1].get("source", "events")
+        report["event_source"] = source
+        if source == "profile_goal":
+            report["notes"].append(
+                "The A event is your profile goal (no target events are set). "
+                "Add one with POST /events to manage several events."
+            )
+    return report
+
+
 # Power curve budget. Per-ride power needs the original FIT (~0.3-0.7 s to
 # download, ~0.2-2 s to decode; a few seconds for a long ride), so a request
 # analyses uncached rides a few at a time and reports the rest as pending_rides.
@@ -841,6 +916,10 @@ def _compute_training_load(g, today: date, days: int = 42) -> dict[str, Any]:
 # Firebase Hosting's 60 s proxy cut (Cloud Run's own timeout is 120 s). The chat
 # tool shares a turn with Claude calls (_CHAT_DEADLINE_S), so it gets less.
 _POWER_CURVE_TIME_BUDGET_S = 30.0
+# The web route uses a shorter budget so the first partial result reaches the UI
+# in about 15 s instead of 30 s+. Each call re-pays the Garmin login and listing
+# (~4 s), so much shorter calls would make the whole first load slower.
+_POWER_CURVE_ROUTE_TIME_BUDGET_S = 15.0
 _POWER_CURVE_CHAT_TIME_BUDGET_S = 12.0
 _POWER_CURVE_MAX_NEW_RIDES = 25
 _POWER_CURVE_CHAT_MAX_NEW_RIDES = 4
@@ -852,7 +931,7 @@ _POWER_CURVE_LOCK = threading.Lock()
 # account. In memory, so it resets on restart and is per instance (there is one);
 # only touched while holding _POWER_CURVE_LOCK. The other Garmin routes have no such
 # guard; they make one or a few calls per request.
-_POWER_CURVE_DOWNLOADS_PER_HOUR = 60
+_POWER_CURVE_DOWNLOADS_PER_HOUR = 200
 _power_curve_downloads: dict[str, list[float]] = {}
 
 
@@ -1786,6 +1865,113 @@ class ProfileUpdate(BaseModel):
     goal_details: str | None = Field(default=None, max_length=500)
 
 
+# -- Target events (periodised plan) ----------------------------------------------
+
+MAX_TARGET_EVENTS = 10
+MAX_EVENT_HORIZON_DAYS = 5 * 366
+
+
+class EventCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    priority: Literal["A", "B", "C"]
+
+    @field_validator("name")
+    @classmethod
+    def _name_not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("name must not be blank")
+        return v
+
+    @field_validator("date")
+    @classmethod
+    def _real_date(cls, v: str) -> str:
+        date.fromisoformat(v)  # ValueError -> 422 for e.g. 2027-02-30
+        return v
+
+
+@app.get("/events")
+def list_events(uid: str = Depends(current_user)) -> dict:
+    """The user's target events. Priority A is the one main event the plan is built
+    toward; B and C are lesser events inside the plan. When no A event is stored but
+    the profile has a goal (goal_name + goal_date), that goal is reported as
+    `profile_goal_fallback` and is used as the A event."""
+    stored = list_target_events(uid)
+    effective = _effective_events(uid)
+    fallback = next((e for e in effective if e["source"] == "profile_goal"), None)
+    out: dict[str, Any] = {"events": stored, "profile_goal_fallback": fallback}
+    if fallback:
+        out["note"] = (
+            "No A event is stored, so your profile goal is used as the A event "
+            "(read-only). Add an A event with POST /events to replace it."
+        )
+    return out
+
+
+@app.post("/events", status_code=201)
+def create_event(body: EventCreate, uid: str = Depends(current_user)) -> dict:
+    """Add a target event. Rules: the date is today or later (and within 5 years),
+    at most 10 events per user, and only one A event at a time: a second A is
+    rejected with 409 (delete or re-prioritise the existing A first); it is not
+    silently demoted."""
+    today = user_today(uid)
+    d = date.fromisoformat(body.date)
+    if d < today:
+        raise HTTPException(422, "Event date must be today or later")
+    if (d - today).days > MAX_EVENT_HORIZON_DAYS:
+        raise HTTPException(422, "Event date is too far ahead (5 years at most)")
+    entry = {
+        "id": uuid.uuid4().hex,
+        "user_id": uid,
+        "name": body.name,
+        "date": body.date,
+        "priority": body.priority,
+        "created_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+    }
+    result = insert_target_event(entry, MAX_TARGET_EVENTS)
+    if result == "limit":
+        raise HTTPException(
+            409, f"At most {MAX_TARGET_EVENTS} events: delete one before adding another"
+        )
+    if result == "a_exists":
+        raise HTTPException(
+            409,
+            "There is already an A event: only one is allowed. Delete it first "
+            "(DELETE /events/{id}), or add this one as B or C.",
+        )
+    return {k: v for k, v in entry.items() if k != "user_id"}
+
+
+@app.delete("/events/{event_id}")
+def delete_event(event_id: str, uid: str = Depends(current_user)) -> dict:
+    if not delete_target_event(event_id, uid):
+        raise HTTPException(404, "Event not found")
+    return {"ok": True}
+
+
+@app.get("/training-plan")
+async def training_plan(uid: str = Depends(current_user)):
+    """Periodised plan (base, build, peak, taper) backwards from the A event with
+    weekly hours, load, long-ride and back-to-back targets, plus this plan against
+    what was actually ridden and whether to adjust. Deterministic generic advice,
+    not coaching (see `assumptions`). Uses the A event, else the profile goal."""
+    today = user_today(uid)
+    events = await run_in_threadpool(_effective_events, uid)
+
+    def work():
+        if not _plan_needs_garmin(events, today):
+            return _compute_training_plan(None, today, events)
+        with GarminSession(uid) as g:
+            return _compute_training_plan(g, today, events)
+
+    try:
+        return await run_in_threadpool(work)
+    except Exception as e:
+        logger.warning(f"Training plan failed: {e}", exc_info=True)
+        raise HTTPException(502, "Garmin data unavailable")
+
+
 @app.get("/profile")
 def get_profile_route(uid: str = Depends(current_user)) -> dict:
     return get_profile(uid)
@@ -1913,7 +2099,13 @@ async def power_curve(
     def work():
         with GarminSession(uid) as g:
             return _compute_power_curve(
-                g, uid, today, days, indoor, started=started
+                g,
+                uid,
+                today,
+                days,
+                indoor,
+                time_budget_s=_POWER_CURVE_ROUTE_TIME_BUDGET_S,
+                started=started,
             )
 
     try:
@@ -2036,6 +2228,7 @@ def admin_delete_user(target_uid: str, uid: str = Depends(admin_user)):
     delete_mcp_api_keys(target_uid)
     delete_garmin_tokens(target_uid)
     delete_power_curve_cache(target_uid)
+    delete_all_target_events(target_uid)
     return {"ok": True, "uid": target_uid}
 
 
@@ -2315,6 +2508,31 @@ try:
             logger.warning(f"MCP power curve failed: {e}", exc_info=True)
             return {"error": "Garmin data unavailable"}
 
+    @mcp.tool()
+    def get_training_plan(ctx: Context) -> dict:
+        """Periodised plan (base, build, peak, taper) toward your A target event, with
+        weekly hours, load, long-ride and back-to-back long-day targets, plus the plan
+        against what you actually rode and whether to adjust (form low or weeks
+        missed). Uses your A event, else your profile goal. Generic advice, not
+        coaching: see the assumptions in the result. Only outdoor climbing counts."""
+        import garmin_core as gm
+
+        uid = _mcp_user(ctx)
+        try:
+            today = user_today(uid)
+            events = _effective_events(uid)
+            if not _plan_needs_garmin(events, today):
+                return gm.compact_training_plan(
+                    _compute_training_plan(None, today, events)
+                )
+            with GarminSession(uid) as g:
+                return gm.compact_training_plan(
+                    _compute_training_plan(g, today, events)
+                )
+        except Exception as e:
+            logger.warning(f"MCP training plan failed: {e}", exc_info=True)
+            return {"error": "Garmin data unavailable"}
+
     # mcp 2.x defaults to a localhost-only Host allowlist (DNS-rebinding guard
     # for unauthenticated local servers); this one is public and authenticated
     # per request by X-MCP-Key, so the allowlist would 421 every real request.
@@ -2518,6 +2736,20 @@ _GARMIN_TOOLS = [
             },
             "required": [],
         },
+    },
+    {
+        "name": "get_training_plan",
+        "description": (
+            "Get the user's periodised training plan toward their A target event (the "
+            "profile goal if no event is set): base, build, peak and taper blocks with "
+            "weekly hours, load, long-ride and back-to-back long-day targets, plus this "
+            "week so far against target (on_track, behind or ahead, days left), the "
+            "recent weeks against plan, and whether the plan was adjusted because form "
+            "is low or weeks were missed. Generic advice, not coaching: state the "
+            "assumptions briefly when giving a plan. Use for \"what should I be doing "
+            "this week\", \"am I on track for the tour\" and \"how long until I peak\"."
+        ),
+        "input_schema": {"type": "object", "properties": {}, "required": []},
     },
     {
         "name": "get_power_curve",
@@ -2764,6 +2996,10 @@ def _execute_garmin_tool(tool_name: str, tool_input: dict, uid: str, client) -> 
     elif tool_name == "get_training_load":
         days_back = max(14, min(tool_input.get("days", 42), 180))
         return _compute_training_load(g, today, days_back)
+    elif tool_name == "get_training_plan":
+        return gm.compact_training_plan(
+            _compute_training_plan(g, today, _effective_events(uid))
+        )
     elif tool_name == "get_power_curve":
         try:
             days_back = int(tool_input.get("days", 90))
@@ -3058,6 +3294,10 @@ async def chat(req: ChatRequest, uid: str = Depends(current_user)):
         f"When the user asks about their power curve, best efforts, FTP or whether they are "
         f"getting stronger, call get_power_curve; if it reports pending_rides, say the "
         f"numbers are partial and call it again. "
+        f"When the user asks whether they are on track, what to do this week, or how the "
+        f"build toward their event is going, call get_training_plan and say plainly "
+        f"that it is generic advice, not coaching. Only outdoor climbing counts toward "
+        f"a climbing goal, never Zwift/indoor elevation. "
         f"Never ask the user for their location: if get_weather returns location_not_set, "
         f"tell them to set it in their profile. "
         f"For a quick question like \"Ride today?\" call only get_weather (and get_training_load "
