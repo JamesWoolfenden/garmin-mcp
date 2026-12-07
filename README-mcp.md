@@ -18,6 +18,7 @@ Garmin Connect MCP server — exposes your Garmin health and activity data as to
 | `get_hrv` | Overnight HRV readings for the last N days |
 | `get_weekly_trends` | Weekly cycling summary with km, hours, and avg power |
 | `get_training_load` | Training load trend: fitness (CTL), fatigue (ATL) and form (TSB) estimated from recent rides — use it for overtraining and "should I go hard today" questions |
+| `get_power_curve` | Power curve: best average power for 5 s, 1 min, 5 min, 20 min and 60 min over the last N days (default 90) with the ride each came from, the change versus the previous N days, W/kg from your latest weight, and an FTP estimate (95% of best 20 min) next to Garmin's FTP with a note when they differ by more than 5%. Includes Zwift and indoor rides (`indoor`: `all` (default), `indoor` or `outdoor`); rides without power are skipped and counted, and an effort spanning a power dropout or recording gap is not counted. Rides are analysed a few at a time from their FIT files: when `pending_rides` is above 0 the result is partial, call again |
 | `get_cycling_ftp` | Current FTP and W/kg |
 | `get_vo2max` | VO2max and lactate threshold history |
 | `get_weight` | Weigh-in history: weight, body fat %, muscle mass |

@@ -2,14 +2,29 @@
 backend. Deliberately free of the mcp library and of any global Garmin client,
 so an mcp upgrade can't break backend endpoints that only need these."""
 
+import logging
 import math
+import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 TYPE_PREF = {"road_biking": 0, "cycling": 1}
 
 
-def _dedup(activities: list[dict]) -> list[dict]:
+def _has_power(a: dict) -> bool:
+    """True when Garmin's activity summary reports any power for the ride."""
+    return bool(a.get("avgPower") or a.get("maxPower") or a.get("normPower"))
+
+
+def _dedup(activities: list[dict], prefer_power: bool = False) -> list[dict]:
+    """Merge overlapping activities (a watch and a bike computer, or a watch and
+    Zwift, recording the same ride) into one, keeping the longest by default.
+
+    prefer_power=True keeps the member that reports power first (then the longest):
+    for the power curve, a longer duplicate with no power meter must not win."""
+
     def _interval(a: dict):
         try:
             start = datetime.fromisoformat(a.get("startTimeLocal", ""))
@@ -40,7 +55,13 @@ def _dedup(activities: list[dict]) -> list[dict]:
 
     out = []
     for candidates in groups:
-        best = max(candidates, key=lambda a: a.get("duration", 0))
+        best = max(
+            candidates,
+            key=lambda a: (
+                prefer_power and _has_power(a),
+                a.get("duration", 0),
+            ),
+        )
         out.append(best)
 
     out.sort(key=lambda a: a.get("startTimeLocal", ""), reverse=True)
@@ -741,6 +762,407 @@ def _training_load_result(series: list[dict]) -> dict[str, Any]:
         "tsb_form": tsb,
         "interpretation": interpretation,
         "daily": series[-14:],
+    }
+
+
+# ── Power curve (mean-max best efforts) ──────────────────────────────────────
+#
+# Per-ride best efforts need the original FIT file (one download + decode per
+# ride), so the work is split: ride_best_efforts() reduces one ride to a few
+# numbers that callers cache per (user, activity), and power_curve_report()
+# aggregates cached rides over a date range, processing at most a bounded number
+# of uncached rides within a time budget (the hosted backend has a 60 s proxy cut
+# and 512Mi of RAM; see backend/main.py _compute_power_curve).
+
+POWER_CURVE_DURATIONS = (
+    (5, "5s"),
+    (60, "1min"),
+    (300, "5min"),
+    (1200, "20min"),
+    (3600, "60min"),
+)
+# Bump when the per-ride result or the dropout policy changes: older cached
+# results are then ignored and recomputed.
+POWER_CURVE_CACHE_VERSION = 1
+POWER_CURVE_TIME_BUDGET_S = 30.0  # of a 60 s proxy cut, leaving room for the listing
+POWER_CURVE_MAX_NEW_RIDES = 25  # measured ~0.7 s a ride on a desktop (0.2-0.5 s download,
+# 0.1-1.3 s decode); the time budget is the real guard, this just caps one request
+POWER_CURVE_MAX_RIDES = 400  # newest first; bounds the cache lookup and the loop
+POWER_CURVE_MIN_DAYS = 7
+POWER_CURVE_MAX_DAYS = 365
+POWER_CURVE_INDOOR_CHOICES = ("all", "indoor", "outdoor")
+FTP_FROM_20MIN = 0.95
+FTP_NOTE_THRESHOLD_PCT = 5
+_PC_MAX_BRIDGE_GAP_S = 2  # one skipped sample at 1 Hz; anything longer is a gap
+_PC_MAX_VALID_WATTS = 3000  # above this a sample is a sensor glitch, not power
+_FIT_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _activity_indoor(a: dict) -> bool:
+    """True for indoor rides: Zwift/virtual rides (Garmin typeKey `virtual_ride`) and
+    Garmin's own `indoor_cycling`."""
+    type_key = ((a.get("activityType") or {}).get("typeKey") or "").lower()
+    return type_key == "virtual_ride" or type_key.startswith("indoor")
+
+
+def _is_cycling_type(a: dict) -> bool:
+    type_key = ((a.get("activityType") or {}).get("typeKey") or "").lower()
+    return any(marker in type_key for marker in _CYCLING_TYPE_MARKERS)
+
+
+def _power_series(records) -> list[float | None]:
+    """FIT record messages -> one power value per second (None = no valid reading).
+
+    Dropout policy: a second with no record (recording paused, device off), a record
+    with no power field (sensor dropout) and an impossible value (negative, or above
+    _PC_MAX_VALID_WATTS) are all None, never 0. A real 0 W sample (coasting) is a
+    valid 0. The only gap that is filled is a single skipped sample (two seconds
+    between records, both readings valid), which repeats the earlier reading."""
+    by_sec: dict[int, float | None] = {}
+    for r in records:
+        ts = r.get("timestamp")
+        if ts is None:
+            continue
+        if hasattr(ts, "timestamp"):
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            sec = int(ts.timestamp())
+        else:
+            sec = int(ts)
+        p = r.get("power")
+        ok = (
+            isinstance(p, (int, float))
+            and not isinstance(p, bool)
+            and 0 <= p <= _PC_MAX_VALID_WATTS
+        )
+        by_sec[sec] = float(p) if ok else None
+    if not by_sec:
+        return []
+    secs = sorted(by_sec)
+    first = secs[0]
+    series: list[float | None] = [None] * (secs[-1] - first + 1)
+    for s in secs:
+        series[s - first] = by_sec[s]
+    for a, b in zip(secs, secs[1:]):
+        if b - a == _PC_MAX_BRIDGE_GAP_S and by_sec[a] is not None and by_sec[b] is not None:
+            series[a - first + 1] = by_sec[a]
+    return series
+
+
+def _best_efforts(series: list[float | None]) -> dict[int, tuple[float, int]]:
+    """Mean-max: for each duration, the highest average power over any window of
+    exactly that many consecutive seconds, as (watts, start offset in s).
+
+    A window containing a missing second (None) is not a valid effort and is
+    skipped; missing seconds are never averaged in as zeros, and never dropped
+    from the divisor either (which would inflate the average). A duration longer
+    than the ride has no entry. One pass per duration over prefix sums: O(n)."""
+    n = len(series)
+    pref = [0.0] * (n + 1)
+    miss = [0] * (n + 1)
+    for i, v in enumerate(series):
+        if v is None:
+            pref[i + 1] = pref[i]
+            miss[i + 1] = miss[i] + 1
+        else:
+            pref[i + 1] = pref[i] + v
+            miss[i + 1] = miss[i]
+    out: dict[int, tuple[float, int]] = {}
+    for d, _label in POWER_CURVE_DURATIONS:
+        if d > n:
+            continue
+        best = -1.0
+        at = 0
+        for i in range(n - d + 1):
+            if miss[i + d] == miss[i]:
+                s = pref[i + d] - pref[i]
+                if s > best:
+                    best = s
+                    at = i
+        if best >= 0:
+            out[d] = (best / d, at)
+    return out
+
+
+def ride_best_efforts(series: list[float | None]) -> dict[str, Any]:
+    """One ride's small cacheable result: {"v", "has_power", "seconds", "best"}.
+
+    has_power is False when no second has a valid reading above 0 W (no power meter,
+    or a meter that never reported): such a ride is skipped, not treated as 0 W."""
+    has_power = any(v for v in series if v is not None)
+    best = _best_efforts(series) if has_power else {}
+    return {
+        "v": POWER_CURVE_CACHE_VERSION,
+        "has_power": bool(has_power),
+        "seconds": len(series),
+        "best": {str(d): {"w": round(w, 1), "at_s": at} for d, (w, at) in best.items()},
+    }
+
+
+def _fit_zip_to_series(zip_bytes: bytes) -> list[float | None]:
+    """Original-format activity download (a zip holding one .fit) -> per-second
+    power series (see _power_series for the dropout policy). Only the record
+    messages are kept; the decoded FIT is released before returning."""
+    import io
+    import zipfile
+
+    from garmin_fit_sdk import Decoder, Stream
+
+    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+        info = next((i for i in z.infolist() if i.filename.endswith(".fit")), None)
+        if info is None:
+            raise ValueError("No .fit file found in download")
+        if info.file_size > _FIT_MAX_BYTES:
+            raise ValueError("FIT file too large")
+        fit_bytes = z.read(info)
+
+    messages, errors = Decoder(Stream.from_bytes_io(io.BytesIO(fit_bytes))).read(
+        apply_scale_and_offset=False,
+        convert_types_to_strings=False,
+        expand_sub_fields=False,
+        expand_components=False,
+        merge_heart_rates=False,
+    )
+    del fit_bytes
+    records = messages.get("record_mesgs") or []
+    if not records and errors:
+        raise ValueError(f"FIT decode failed: {errors[0]}")
+    series = _power_series(records)
+    del messages, records
+    return series
+
+
+def garmin_ftp_from(g) -> int | None:
+    """Garmin's cycling FTP from an authenticated client, or None."""
+    try:
+        data = g.get_cycling_ftp()
+    except Exception:
+        return None
+    if isinstance(data, list):
+        data = data[0] if data else None
+    ftp = data.get("functionalThresholdPower") if isinstance(data, dict) else None
+    return int(ftp) if ftp else None
+
+
+def latest_weight_kg_from(g, today: date) -> float | None:
+    """Most recent weigh-in in the last 30 days, in kg, or None."""
+    try:
+        data = g.get_weigh_ins((today - timedelta(days=30)).isoformat(), today.isoformat())
+        summaries = [
+            s for s in (data or {}).get("dailyWeightSummaries") or [] if s.get("summaryDate")
+        ]
+        if not summaries:
+            return None
+        grams = max(summaries, key=lambda s: s["summaryDate"]).get("latestWeight", {}).get("weight")
+        return round(grams / 1000, 2) if grams else None
+    except Exception:
+        return None
+
+
+def power_curve_report(
+    acts: list[dict],
+    *,
+    today: date,
+    days: int = 90,
+    indoor: str = "all",
+    download,
+    cache_get,
+    cache_put,
+    weight_kg: float | None = None,
+    garmin_ftp: int | None = None,
+    time_budget_s: float = POWER_CURVE_TIME_BUDGET_S,
+    max_new_rides: int = POWER_CURVE_MAX_NEW_RIDES,
+    max_rides: int = POWER_CURVE_MAX_RIDES,
+    started: float | None = None,
+    clock=time.monotonic,
+) -> dict[str, Any]:
+    """Best 5 s / 1 min / 5 min / 20 min / 60 min power for the last `days` days,
+    against the `days` before that, with the ride each came from, W/kg, and an FTP
+    estimate (95% of best 20 min) next to Garmin's.
+
+    `acts` are Garmin activity summaries covering both windows. `download(id)` returns
+    the original-format zip; `cache_get(ids) -> {id: result}` and `cache_put(id,
+    result)` persist ride_best_efforts() results (cache_get must only return results of
+    POWER_CURVE_CACHE_VERSION). At most `max_new_rides` uncached rides are downloaded,
+    one at a time and newest first, and no new ride starts after `time_budget_s`
+    (measured from `started`); the rest are reported as pending_rides so the caller can
+    ask again. Rides without power are skipped and counted, never averaged as 0 W; a
+    failed download or decode is counted and not cached."""
+    if indoor not in POWER_CURVE_INDOOR_CHOICES:
+        raise ValueError(f"indoor must be one of {', '.join(POWER_CURVE_INDOOR_CHOICES)}")
+    days = max(POWER_CURVE_MIN_DAYS, min(int(days), POWER_CURVE_MAX_DAYS))
+    t0 = started if started is not None else clock()
+    cur_start = today - timedelta(days=days - 1)
+    prev_start = cur_start - timedelta(days=days)
+
+    rides: list[tuple[date, dict, bool]] = []
+    for a in _dedup(acts, prefer_power=True):
+        if not _is_cycling_type(a) or a.get("activityId") is None:
+            continue
+        try:
+            rd = date.fromisoformat((a.get("startTimeLocal") or "")[:10])
+        except ValueError:
+            continue
+        if not prev_start <= rd <= today:
+            continue
+        is_indoor = _activity_indoor(a)
+        if (indoor == "indoor" and not is_indoor) or (indoor == "outdoor" and is_indoor):
+            continue
+        rides.append((rd, a, is_indoor))
+    rides.sort(key=lambda t: (t[0], t[1].get("startTimeLocal") or ""), reverse=True)
+    truncated = len(rides) > max_rides
+    rides = rides[:max_rides]
+
+    counts = {"without_power": 0, "excluded": 0, "failed": 0}
+    todo: list[tuple[date, dict, bool]] = []
+    for item in rides:
+        a = item[1]
+        if a.get("excludeFromPowerCurveReports"):
+            counts["excluded"] += 1  # the rider excluded it from Garmin's own power curve
+        elif not _has_power(a):
+            counts["without_power"] += 1  # Garmin's summary reports no power at all
+        else:
+            todo.append(item)
+
+    ids = [str(a["activityId"]) for _, a, _ in todo]
+    cached = cache_get(ids) if ids else {}
+    usable: list[tuple[date, dict, bool, dict]] = []
+    fetched = pending = 0
+    for (rd, a, is_indoor), aid in zip(todo, ids):
+        res = cached.get(aid)
+        if res is None:
+            if fetched >= max_new_rides or clock() - t0 >= time_budget_s:
+                pending += 1
+                continue
+            fetched += 1
+            try:
+                res = ride_best_efforts(_fit_zip_to_series(download(aid)))
+            except Exception:
+                logger.warning("power curve: ride %s failed", aid, exc_info=True)
+                counts["failed"] += 1
+                continue
+            try:
+                cache_put(aid, res)
+            except Exception:
+                logger.warning("power curve: could not cache ride %s", aid, exc_info=True)
+        if not res.get("has_power"):
+            counts["without_power"] += 1
+            continue
+        usable.append((rd, a, is_indoor, res))
+
+    def per_kg(w: int) -> float | None:
+        return round(w / weight_kg, 2) if weight_kg else None
+
+    def best_of(window: list[tuple[date, dict, bool, dict]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for d, label in POWER_CURVE_DURATIONS:
+            top = None
+            for rd, a, is_indoor, res in window:  # newest first: ties keep the newest
+                e = res["best"].get(str(d))
+                if e and (top is None or e["w"] > top[0]["w"]):
+                    top = (e, rd, a, is_indoor)
+            if top:
+                e, rd, a, is_indoor = top
+                watts = int(round(e["w"]))
+                out[label] = {
+                    "watts": watts,
+                    "w_per_kg": per_kg(watts),
+                    "activity_id": str(a["activityId"]),
+                    "date": rd.isoformat(),
+                    "name": (a.get("activityName") or "")[:100],
+                    "indoor": is_indoor,
+                    "start_offset_s": e["at_s"],
+                }
+        return out
+
+    current = best_of([u for u in usable if u[0] >= cur_start])
+    previous = best_of([u for u in usable if u[0] < cur_start])
+
+    change: dict[str, Any] = {}
+    for _d, label in POWER_CURVE_DURATIONS:
+        c, p = current.get(label), previous.get(label)
+        change[label] = (
+            {
+                "watts": c["watts"] - p["watts"],
+                "pct": round((c["watts"] - p["watts"]) / p["watts"] * 100, 1),
+            }
+            if c and p and p["watts"]
+            else None
+        )
+
+    ftp: dict[str, Any] = {
+        "estimate_w": None,
+        "estimate_w_per_kg": None,
+        "basis": None,
+        "garmin_ftp_w": garmin_ftp,
+        "garmin_ftp_w_per_kg": per_kg(garmin_ftp) if garmin_ftp else None,
+        "difference_pct": None,
+        "note": None,
+    }
+    b20 = current.get("20min")
+    if b20:
+        est = round(b20["watts"] * FTP_FROM_20MIN)
+        ftp["estimate_w"] = est
+        ftp["estimate_w_per_kg"] = per_kg(est)
+        ftp["basis"] = f"{int(FTP_FROM_20MIN * 100)}% of best 20 min ({b20['watts']} W)"
+        if garmin_ftp:
+            ftp["difference_pct"] = round((est - garmin_ftp) / garmin_ftp * 100, 1)
+            if abs(est - garmin_ftp) * 100 > FTP_NOTE_THRESHOLD_PCT * garmin_ftp:
+                pct = abs(ftp["difference_pct"])
+                if est < garmin_ftp:
+                    ftp["note"] = (
+                        f"The estimate ({est} W) is {pct}% below Garmin's FTP ({garmin_ftp} W): "
+                        "Garmin's value may be too high, or there was no maximal 20 min effort "
+                        "in this window."
+                    )
+                else:
+                    ftp["note"] = (
+                        f"The estimate ({est} W) is {pct}% above Garmin's FTP ({garmin_ftp} W): "
+                        "Garmin's value may be out of date."
+                    )
+
+    notes = [
+        "Efforts spanning a recording gap or power dropout are not counted, and rides "
+        "without power are skipped, never treated as 0 W."
+    ]
+    if pending:
+        notes.append(
+            f"{pending} ride(s) are not analysed yet (they are processed a few at a time): "
+            "ask again for a more complete result."
+        )
+    if counts["failed"]:
+        notes.append(
+            f"{counts['failed']} ride(s) could not be downloaded or decoded and were left out."
+        )
+    if truncated:
+        notes.append(f"Only the newest {max_rides} rides in the range were considered.")
+
+    return {
+        "window": {
+            "days": days,
+            "current": {"start": cur_start.isoformat(), "end": today.isoformat()},
+            "previous": {
+                "start": prev_start.isoformat(),
+                "end": (cur_start - timedelta(days=1)).isoformat(),
+            },
+        },
+        "indoor_filter": indoor,
+        "weight_kg": weight_kg,
+        "current": current,
+        "previous": previous,
+        "change": change,
+        "ftp": ftp,
+        "rides": {
+            "considered": len(rides),
+            "analysed": len(usable),
+            "without_power": counts["without_power"],
+            "excluded": counts["excluded"],
+            "failed": counts["failed"],
+            "truncated": truncated,
+        },
+        "pending_rides": pending,
+        "complete": pending == 0,
+        "notes": notes,
     }
 
 

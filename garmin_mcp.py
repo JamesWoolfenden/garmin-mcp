@@ -7,6 +7,7 @@ Run `garmin-setup` once to authenticate and save session tokens.
 import os
 import stat
 import threading
+import time
 from datetime import date, datetime, timedelta
 from getpass import getpass
 from pathlib import Path
@@ -17,7 +18,12 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from garmin_core import (  # noqa: F401  (re-exported: tests and tools use these)
+    POWER_CURVE_CACHE_VERSION,
+    POWER_CURVE_INDOOR_CHOICES,
+    POWER_CURVE_MAX_DAYS,
+    POWER_CURVE_MIN_DAYS,
     TYPE_PREF,
+    _activity_indoor,
     _analyse_heart_rates,
     _avg_hr_fields,
     _clothing_advice,
@@ -29,7 +35,10 @@ from garmin_core import (  # noqa: F401  (re-exported: tests and tools use these
     _weekly_ride_summary,
     _wind_dir,
     courses_from,
+    garmin_ftp_from,
     get_weather as _get_weather,
+    latest_weight_kg_from,
+    power_curve_report,
 )
 
 # Resolve and normalise the token directory (expanduser handles ~, resolve normalises)
@@ -138,6 +147,7 @@ def get_recent_activities(limit: int = 10) -> list[dict[str, Any]]:
             "date": a.get("startTimeLocal", "")[:10],
             "name": (a.get("activityName") or "")[:100],
             "type": a.get("activityType", {}).get("typeKey"),
+            "indoor": _activity_indoor(a),
             "distance_km": round(a.get("distance", 0) / 1000, 2),
             "duration_min": int(a.get("duration", 0) // 60),
             **_avg_hr_fields(a),
@@ -1118,6 +1128,71 @@ def get_training_load(days: int = 42) -> dict[str, Any]:
 
     series = _training_load_series(acts, today, days, ftp, resting_hr)
     return _training_load_result(series)
+
+
+# Per-ride best efforts for this process (the local server has no database): a ride's
+# result is computed once per run of the server, never holding more than one FIT.
+_power_curve_cache: dict[str, dict] = {}
+_power_curve_lock = threading.Lock()
+
+
+@mcp.tool()
+def get_power_curve(days: int = 90, indoor: str = "all") -> dict[str, Any]:
+    """Return the power curve: best average power for 5 s, 1 min, 5 min, 20 min and 60 min.
+
+    Covers the last `days` days and compares with the `days` before, giving the change
+    per duration, the ride each best came from, W/kg (latest weight; watts only when
+    there is no weight), and an FTP estimate (95% of the best 20 min) next to Garmin's
+    FTP, with a note when they differ by more than 5%.
+
+    Zwift (virtual_ride) and other indoor rides are included by default. Rides without
+    power are skipped and counted, never treated as 0 W; an effort that spans a recording
+    gap or power dropout is not counted (real 0 W coasting is). Per-ride power comes from
+    the original FIT file, so rides are analysed a few at a time within a time budget:
+    when `pending_rides` is above 0 the result is partial, call again for the rest.
+
+    Args:
+        days: Length of each of the two windows (default 90, 7 to 365).
+        indoor: "all" (default), "indoor" (Zwift and indoor cycling only) or "outdoor".
+    """
+    if indoor not in POWER_CURVE_INDOOR_CHOICES:
+        raise ToolError(f"indoor must be one of {', '.join(POWER_CURVE_INDOOR_CHOICES)}")
+    started = time.monotonic()
+    days = max(POWER_CURVE_MIN_DAYS, min(days, POWER_CURVE_MAX_DAYS))
+    today = date.today()
+    c = client()
+    acts = c.get_activities_by_date(
+        (today - timedelta(days=2 * days - 1)).isoformat(), today.isoformat()
+    )
+    weight_kg = latest_weight_kg_from(c, today)
+    garmin_ftp = garmin_ftp_from(c)
+
+    def download(activity_id: str) -> bytes:
+        return c.download_activity(
+            activity_id, dl_fmt=Garmin.ActivityDownloadFormat.ORIGINAL
+        )
+
+    def cache_get(ids: list[str]) -> dict[str, dict]:
+        return {
+            i: _power_curve_cache[i]
+            for i in ids
+            if _power_curve_cache.get(i, {}).get("v") == POWER_CURVE_CACHE_VERSION
+        }
+
+    # One decode at a time even if the client fires overlapping calls.
+    with _power_curve_lock:
+        return power_curve_report(
+            acts,
+            today=today,
+            days=days,
+            indoor=indoor,
+            download=download,
+            cache_get=cache_get,
+            cache_put=_power_curve_cache.__setitem__,
+            weight_kg=weight_kg,
+            garmin_ftp=garmin_ftp,
+            started=started,
+        )
 
 
 @mcp.tool()

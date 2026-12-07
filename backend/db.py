@@ -159,6 +159,18 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS manual_activities_user_date
             ON manual_activities(user_id, date);
+
+        -- Per-ride power-curve best efforts (a few hundred bytes a ride; never the
+        -- raw FIT records). Keyed by user so one user's rides are never served to
+        -- another; `version` is garmin_core.POWER_CURVE_CACHE_VERSION.
+        CREATE TABLE IF NOT EXISTS power_curve_cache (
+            user_id      TEXT NOT NULL,
+            activity_id  TEXT NOT NULL,
+            version      INTEGER NOT NULL,
+            result_json  TEXT NOT NULL,
+            computed_at  TEXT NOT NULL,
+            PRIMARY KEY (user_id, activity_id)
+        );
     """)
     for migration in [
         "ALTER TABLE food_entries ADD COLUMN macros_json TEXT",
@@ -360,6 +372,56 @@ def get_user_for_mcp_key(key_hash: str) -> str | None:
 
 def delete_mcp_api_keys(user_id: str) -> None:
     get_db().execute("DELETE FROM mcp_api_keys WHERE user_id=?", (user_id,))
+    get_db().commit()
+
+
+# ── Power curve cache ─────────────────────────────────────────────────────────
+
+
+def get_power_curve_cache(
+    user_id: str, activity_ids: list[str], version: int
+) -> dict[str, dict]:
+    """Cached per-ride results for this user and algorithm version, by activity id."""
+    out: dict[str, dict] = {}
+    ids = [str(i) for i in activity_ids]
+    for start in range(0, len(ids), 500):  # stay under SQLite's variable limit
+        chunk = ids[start : start + 500]
+        rows = (
+            get_db()
+            .execute(
+                "SELECT activity_id, result_json FROM power_curve_cache "
+                f"WHERE user_id=? AND version=? AND activity_id IN ({','.join('?' * len(chunk))})",
+                (user_id, version, *chunk),
+            )
+            .fetchall()
+        )
+        for r in rows:
+            try:
+                out[r["activity_id"]] = json.loads(r["result_json"])
+            except ValueError:
+                continue  # corrupt row: treated as a miss and recomputed
+    return out
+
+
+def put_power_curve_cache(
+    user_id: str, activity_id: str, version: int, result: dict
+) -> None:
+    get_db().execute(
+        "INSERT OR REPLACE INTO power_curve_cache "
+        "(user_id, activity_id, version, result_json, computed_at) VALUES (?, ?, ?, ?, ?)",
+        (
+            user_id,
+            str(activity_id),
+            version,
+            json.dumps(result),
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+    get_db().commit()
+
+
+def delete_power_curve_cache(user_id: str) -> None:
+    get_db().execute("DELETE FROM power_curve_cache WHERE user_id=?", (user_id,))
     get_db().commit()
 
 

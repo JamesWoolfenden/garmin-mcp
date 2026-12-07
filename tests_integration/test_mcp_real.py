@@ -63,7 +63,7 @@ def _call(name, args=None):
 
 def test_stdio_tools_registered():
     # public API (list_tools is async), not the private _tool_manager
-    assert len(asyncio.run(garmin_mcp.mcp.list_tools())) == 19
+    assert len(asyncio.run(garmin_mcp.mcp.list_tools())) == 20
 
 
 def test_stdio_server_serves_and_surfaces_tool_error_text(tmp_path, monkeypatch):

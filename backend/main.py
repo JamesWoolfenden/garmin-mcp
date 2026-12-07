@@ -18,15 +18,16 @@ import asyncio
 import json
 from contextlib import AsyncExitStack, asynccontextmanager
 import os
+import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import firebase_admin
 from firebase_admin import auth as firebase_auth
-from fastapi import FastAPI, HTTPException, Request, Depends
+from fastapi import FastAPI, HTTPException, Query, Request, Depends
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
@@ -49,10 +50,12 @@ from db import (
     delete_push_subscription,
     delete_garmin_tokens,
     delete_mcp_api_keys,
+    delete_power_curve_cache,
     delete_registered_user,
     get_all_subscribed_users,
     get_food_entries,
     get_manual_activities,
+    get_power_curve_cache,
     get_profile,
     get_push_subscriptions,
     get_registered_email,
@@ -62,6 +65,7 @@ from db import (
     list_access_requests,
     list_registered_users,
     load_chat_history,
+    put_power_curve_cache,
     register_user,
     save_chat_message,
     save_garmin_tokens,
@@ -70,6 +74,7 @@ from db import (
     upsert_push_subscription,
 )
 from garmin_client import GarminSession, validate_token_keys
+from garmin_core import POWER_CURVE_MAX_DAYS, POWER_CURVE_MIN_DAYS
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -589,7 +594,7 @@ def _is_cycling_activity(a: dict) -> bool:
 def _recent_rides_from_session(g, limit: int = 5) -> list[dict[str, Any]]:
     """Most recent cycling activities, for the Ride tab's activity list. Uses
     the caller's already-open Garmin session (see _compute_weight_trend)."""
-    from garmin_core import _avg_hr_fields, _dedup
+    from garmin_core import _activity_indoor, _avg_hr_fields, _dedup
 
     raw = g.get_activities(0, max(limit * 6, 30))
     cycling = [a for a in _dedup(raw) if _is_cycling_activity(a)][:limit]
@@ -598,6 +603,7 @@ def _recent_rides_from_session(g, limit: int = 5) -> list[dict[str, Any]]:
             "activity_id": a.get("activityId"),
             "date": a.get("startTimeLocal", "")[:10],
             "name": (a.get("activityName") or "")[:100],
+            "indoor": _activity_indoor(a),
             "distance_km": round(a.get("distance", 0) / 1000, 2),
             "duration_min": int(a.get("duration", 0) // 60),
             "avg_power_w": a.get("avgPower"),
@@ -789,6 +795,82 @@ def _compute_training_load(g, today: date, days: int = 42) -> dict[str, Any]:
 
     series = gm._training_load_series(acts, today, days, ftp, resting_hr)
     return gm._training_load_result(series)
+
+
+# Power curve budget. Per-ride power needs the original FIT (~0.3-0.7 s to
+# download, ~0.2-2 s to decode; a few seconds for a long ride), so a request
+# analyses uncached rides a few at a time and reports the rest as pending_rides.
+# The route's 30 s leaves room for session login and the activity listing inside
+# Firebase Hosting's 60 s proxy cut (Cloud Run's own timeout is 120 s). The chat
+# tool shares a turn with Claude calls (_CHAT_DEADLINE_S), so it gets less.
+_POWER_CURVE_TIME_BUDGET_S = 30.0
+_POWER_CURVE_CHAT_TIME_BUDGET_S = 12.0
+_POWER_CURVE_MAX_NEW_RIDES = 25
+_POWER_CURVE_CHAT_MAX_NEW_RIDES = 4
+# One FIT is decoded at a time process-wide (512Mi instance): concurrent requests
+# queue here, and the wait counts against their own time budget.
+_POWER_CURVE_LOCK = threading.Lock()
+
+
+class PowerCurveBusy(Exception):
+    """Another power-curve request is still using the one decode slot."""
+
+
+def _compute_power_curve(
+    g,
+    uid: str,
+    today: date,
+    days: int = 90,
+    indoor: str = "all",
+    time_budget_s: float | None = None,
+    max_new_rides: int | None = None,
+    started: float | None = None,
+) -> dict[str, Any]:
+    """Power curve for this user using the caller's already-open Garmin session.
+    Per-ride best efforts are cached in power_curve_cache (see db.py), keyed by user.
+    `today` is the caller's user-local date (see user_today). `started` is when the
+    request began (time.monotonic()), so time spent before this call counts."""
+    import garmin_core as gm
+    from garminconnect import Garmin as _Garmin
+
+    started = time.monotonic() if started is None else started
+    budget = _POWER_CURVE_TIME_BUDGET_S if time_budget_s is None else time_budget_s
+    max_new = _POWER_CURVE_MAX_NEW_RIDES if max_new_rides is None else max_new_rides
+    days = max(POWER_CURVE_MIN_DAYS, min(days, POWER_CURVE_MAX_DAYS))
+    version = gm.POWER_CURVE_CACHE_VERSION
+
+    # Both windows: the last `days` days and the `days` before them.
+    start = today - timedelta(days=2 * days - 1)
+    acts = g.get_activities_by_date(start.isoformat(), today.isoformat())
+    weight_kg = gm.latest_weight_kg_from(g, today)
+    garmin_ftp = gm.garmin_ftp_from(g)
+
+    def download(activity_id: str) -> bytes:
+        return g.download_activity(
+            activity_id, dl_fmt=_Garmin.ActivityDownloadFormat.ORIGINAL
+        )
+
+    if not _POWER_CURVE_LOCK.acquire(
+        timeout=max(0.0, budget - (time.monotonic() - started))
+    ):
+        raise PowerCurveBusy()
+    try:
+        return gm.power_curve_report(
+            acts,
+            today=today,
+            days=days,
+            indoor=indoor,
+            download=download,
+            cache_get=lambda ids: get_power_curve_cache(uid, ids, version),
+            cache_put=lambda aid, res: put_power_curve_cache(uid, aid, version, res),
+            weight_kg=weight_kg,
+            garmin_ftp=garmin_ftp,
+            time_budget_s=budget,
+            max_new_rides=max_new,
+            started=started,
+        )
+    finally:
+        _POWER_CURVE_LOCK.release()
 
 
 def _compute_weekly_trends(g, today: date, weeks: int = 8) -> list[dict[str, Any]]:
@@ -1750,6 +1832,37 @@ async def progression(uid: str = Depends(current_user)):
     return {"vo2max": vo2max, "weight_trend": weight_trend, "recent_rides": recent_rides}
 
 
+# -- Power curve (best 5 s / 1 / 5 / 20 / 60 min power, FTP estimate) -------------
+
+
+@app.get("/power-curve")
+async def power_curve(
+    uid: str = Depends(current_user),
+    days: int = Query(90, ge=POWER_CURVE_MIN_DAYS, le=POWER_CURVE_MAX_DAYS),
+    indoor: Literal["all", "indoor", "outdoor"] = "all",
+):
+    """Best efforts over the last `days` days vs the `days` before, with the ride
+    each came from. Zwift (virtual_ride) and other indoor rides are included
+    unless indoor=outdoor. Uncached rides are analysed a few at a time: while
+    `complete` is false and `pending_rides` > 0, call again for the rest."""
+    started = time.monotonic()
+    today = user_today(uid)
+
+    def work():
+        with GarminSession(uid) as g:
+            return _compute_power_curve(
+                g, uid, today, days, indoor, started=started
+            )
+
+    try:
+        return await run_in_threadpool(work)
+    except PowerCurveBusy:
+        raise HTTPException(429, "A power curve is already being computed, retry shortly")
+    except Exception as e:
+        logger.warning(f"Power curve failed: {e}", exc_info=True)
+        raise HTTPException(502, "Garmin data unavailable")
+
+
 # -- Garmin token upload -------------------------------------------------------
 
 
@@ -1860,6 +1973,7 @@ def admin_delete_user(target_uid: str, uid: str = Depends(admin_user)):
     # Garmin login would otherwise keep working for a removed user.
     delete_mcp_api_keys(target_uid)
     delete_garmin_tokens(target_uid)
+    delete_power_curve_cache(target_uid)
     return {"ok": True, "uid": target_uid}
 
 
@@ -2312,8 +2426,36 @@ _GARMIN_TOOLS = [
         },
     },
     {
+        "name": "get_power_curve",
+        "description": (
+            "Get the user's power curve: best average power for 5 s, 1 min, 5 min, 20 min "
+            "and 60 min over the last N days, the ride each came from, W/kg (latest weight), "
+            "the change versus the previous N days, and an FTP estimate (95% of best 20 min) "
+            "next to Garmin's FTP with a note when they differ by more than 5%. Includes "
+            "Zwift/indoor rides by default. Rides without power are skipped and counted. "
+            "Rides are analysed a few at a time: if the result has pending_rides > 0, say "
+            "it is partial and call again to include the rest. Use for fitness progress, "
+            "FTP and \"am I getting stronger\" questions."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "Length of each of the two windows in days (default 90, 7 to 365)",
+                },
+                "indoor": {
+                    "type": "string",
+                    "enum": ["all", "indoor", "outdoor"],
+                    "description": "Which rides to include (default all; indoor covers Zwift and indoor cycling)",
+                },
+            },
+            "required": [],
+        },
+    },
+    {
         "name": "get_recent_activities",
-        "description": "Get recent cycling and running activities with distance, duration, HR, power, and elevation.",
+        "description": "Get recent cycling and running activities with distance, duration, HR, power, elevation, and an indoor flag (Zwift and indoor cycling are indoor).",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -2528,6 +2670,25 @@ def _execute_garmin_tool(tool_name: str, tool_input: dict, uid: str, client) -> 
     elif tool_name == "get_training_load":
         days_back = max(14, min(tool_input.get("days", 42), 180))
         return _compute_training_load(g, today, days_back)
+    elif tool_name == "get_power_curve":
+        try:
+            days_back = int(tool_input.get("days", 90))
+        except (TypeError, ValueError):
+            days_back = 90
+        try:
+            return _compute_power_curve(
+                g,
+                uid,
+                today,
+                days_back,
+                tool_input.get("indoor", "all"),
+                time_budget_s=_POWER_CURVE_CHAT_TIME_BUDGET_S,
+                max_new_rides=_POWER_CURVE_CHAT_MAX_NEW_RIDES,
+            )
+        except ValueError as e:
+            return {"error": str(e)}
+        except PowerCurveBusy:
+            return {"error": "Another power curve is being computed; try again shortly."}
     elif tool_name == "get_cycling_ftp":
         ftp_data = g.get_cycling_ftp()
         ftp = None
@@ -2564,6 +2725,7 @@ def _execute_garmin_tool(tool_name: str, tool_input: dict, uid: str, client) -> 
                 "date": a.get("startTimeLocal", "")[:10],
                 "name": (a.get("activityName") or "")[:100],
                 "type": a.get("activityType", {}).get("typeKey"),
+                "indoor": gm._activity_indoor(a),
                 "distance_km": round(a.get("distance", 0) / 1000, 2),
                 "duration_min": int(a.get("duration", 0) // 60),
                 **gm._avg_hr_fields(a),
@@ -2797,6 +2959,9 @@ async def chat(req: ChatRequest, uid: str = Depends(current_user)):
         f"call get_weather without latitude/longitude (it uses their saved home location) "
         f"with days of at least 2, using the forecast day that matches the date they mean; "
         f"call get_courses for route options and get_training_load for how hard to go. "
+        f"When the user asks about their power curve, best efforts, FTP or whether they are "
+        f"getting stronger, call get_power_curve; if it reports pending_rides, say the "
+        f"numbers are partial and call it again. "
         f"Never ask the user for their location: if get_weather returns location_not_set, "
         f"tell them to set it in their profile. "
         f"For a quick question like \"Ride today?\" call only get_weather (and get_training_load "
