@@ -189,6 +189,21 @@ describe("PowerCurve polling", () => {
     expect(getPowerCurve).toHaveBeenCalledTimes(1);
   });
 
+  it("shows the throttle note, not the first (gap-policy) note, when paused", async () => {
+    getPowerCurve.mockResolvedValue(data({
+      complete: false, pending_rides: 4, throttled: true,
+      notes: [
+        "Efforts spanning a recording gap or power dropout are not counted.",
+        "Downloads are limited to 60 an hour per user to protect your Garmin account: ask again later for the rest.",
+      ],
+    }));
+    render(<PowerCurve />);
+    await screen.findByRole("button", { name: /try again later/i });
+    const status = screen.getAllByRole("status").map((el) => el.textContent).join(" | ");
+    expect(status).toMatch(/Downloads are limited to 60 an hour/);
+    expect(status).not.toMatch(/recording gap/);
+  });
+
   it("stops on throttled", async () => {
     getPowerCurve.mockResolvedValue(data({ complete: false, pending_rides: 4, throttled: true }));
     render(<PowerCurve />);

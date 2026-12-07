@@ -59,3 +59,11 @@ export function formatChange(change) {
   const pct = change.pct != null ? ` (${sign}${Math.abs(change.pct).toFixed(1)}%)` : "";
   return { dir: w > 0 ? "up" : "down", text: `${sign}${Math.abs(w)} W${pct}` };
 }
+
+// The note that explains why loading paused. The backend's `notes` start with the
+// gap-policy explanation, so picking notes[0] showed the wrong sentence.
+export function limitNote(data) {
+  const notes = data?.notes || [];
+  const hit = notes.find((n) => /limit|throttl|rate|too many|wait|later/i.test(n));
+  return hit || "Garmin is limiting requests.";
+}

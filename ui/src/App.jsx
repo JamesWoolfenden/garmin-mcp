@@ -5,7 +5,7 @@ import { niceTicks, shortDate } from "./lib/chart";
 import { logEntry, deleteFood, deleteActivity, getBalance, sendChat, getChatHistory, createGarminUploadToken, createMcpKey, getProfile, updateProfile, requestAccess, getCyclingForecast, getProgression, getPowerCurve } from "./lib/api";
 import { usePush } from "./hooks/usePush";
 import { RIDE_TYPES, RIDE_LENGTHS, RATING_COLOR, formatWindow, inWindow, loadRidePrefs, saveRidePrefs } from "./lib/ride";
-import { POWER_DURATIONS, POWER_INDOOR, POWER_PERIODS, MAX_POWER_CALLS, POWER_RETRY_MS, MAX_POWER_429_RETRIES, loadPowerPrefs, savePowerPrefs, barPercent, formatChange } from "./lib/power";
+import { POWER_DURATIONS, POWER_INDOOR, POWER_PERIODS, MAX_POWER_CALLS, POWER_RETRY_MS, MAX_POWER_429_RETRIES, loadPowerPrefs, savePowerPrefs, barPercent, formatChange, limitNote } from "./lib/power";
 import { useAuth } from "./hooks/useAuth";
 import { signInWithGoogle, signInWithEmail, registerWithEmail, signOutUser, sendVerificationEmail, refreshEmailVerified } from "./firebase";
 import "./App.css";
@@ -1058,7 +1058,7 @@ export function PowerCurve() {
       )}
       {status === "limited" && (
         <p role="status" style={{fontSize:"13px",color:"var(--warn)",marginBottom:"8px"}}>
-          {data?.notes?.length ? data.notes[0] : "Garmin is limiting requests."}{" "}
+          {limitNote(data)}{" "}
           <button type="button" className="link-btn" onClick={retry}>Try again later</button>
         </p>
       )}
