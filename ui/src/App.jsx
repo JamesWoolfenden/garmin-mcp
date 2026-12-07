@@ -6,6 +6,7 @@ import { logEntry, deleteFood, deleteActivity, getBalance, sendChat, getChatHist
 import { usePush } from "./hooks/usePush";
 import { RIDE_TYPES, RIDE_LENGTHS, RATING_COLOR, formatWindow, inWindow, loadRidePrefs, saveRidePrefs } from "./lib/ride";
 import { POWER_DURATIONS, POWER_INDOOR, POWER_PERIODS, MAX_POWER_CALLS, POWER_RETRY_MS, MAX_POWER_429_RETRIES, loadPowerPrefs, savePowerPrefs, barPercent, formatChange, limitNote } from "./lib/power";
+import { TrainingPlan } from "./TrainingPlan";
 import { useAuth } from "./hooks/useAuth";
 import { signInWithGoogle, signInWithEmail, registerWithEmail, signOutUser, sendVerificationEmail, refreshEmailVerified } from "./firebase";
 import "./App.css";
@@ -1262,6 +1263,10 @@ export function CyclingProgress() {
 
       <CollapsibleSection id="power" title="Power">
         <PowerCurve />
+      </CollapsibleSection>
+
+      <CollapsibleSection id="plan" title="Training plan">
+        <TrainingPlan />
       </CollapsibleSection>
 
       <CollapsibleSection id="weight" title="Weight trend">

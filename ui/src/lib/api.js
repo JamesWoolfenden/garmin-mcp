@@ -56,3 +56,8 @@ export const getCyclingForecast = (rideType = "road", minHours = 2) =>
 export const getProgression = () => req("/progression");
 export const getPowerCurve = (days = 90, indoor = "all") =>
   req(`/power-curve?days=${encodeURIComponent(days)}&indoor=${encodeURIComponent(indoor)}`);
+export const getEvents = () => req("/events");
+export const createEvent = (name, date, priority) =>
+  req("/events", { method: "POST", body: JSON.stringify({ name, date, priority }) });
+export const deleteEvent = (id) => req(`/events/${encodeURIComponent(id)}`, { method: "DELETE" });
+export const getTrainingPlan = () => req("/training-plan");

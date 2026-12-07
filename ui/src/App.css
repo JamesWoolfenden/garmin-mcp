@@ -122,3 +122,22 @@ body { font-family: var(--font); color: var(--text); -webkit-font-smoothing: ant
 .power-ride { color: var(--text); }
 .power-ftp { display: flex; gap: 24px; flex-wrap: wrap; margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); }
 .power-ftp-num { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.plan-card { padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); margin: 8px 0 12px; }
+.plan-adjust { padding: 10px 12px; border: 1px solid var(--warn); background: var(--warn-dim); border-radius: var(--radius); font-size: 13px; margin: 8px 0; }
+.plan-chip { font-size: 11px; border-radius: 999px; padding: 1px 8px; border: 1px solid var(--border); white-space: nowrap; }
+.plan-chip-on_track { color: var(--ok); background: var(--ok-dim); }
+.plan-chip-behind { color: var(--warn); background: var(--warn-dim); }
+.plan-chip-ahead { color: var(--accent); background: var(--accent-dim); }
+.plan-phase-badge { font-size: 11px; border-radius: 999px; padding: 1px 8px; background: var(--accent-dim); color: var(--accent); }
+.plan-table .plan-group th { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; padding-top: 10px; }
+.plan-row { border-left: 3px solid var(--border); }
+.plan-row.plan-phase-base { border-left-color: var(--ok); }
+.plan-row.plan-phase-build { border-left-color: var(--accent); }
+.plan-row.plan-phase-peak { border-left-color: var(--over); }
+.plan-row.plan-phase-taper { border-left-color: var(--warn); }
+.plan-current { background: var(--accent-dim); }
+.plan-past { opacity: 0.55; }
+.plan-events { list-style: none; margin: 6px 0; padding: 0; }
+.plan-events li { display: flex; gap: 8px; align-items: center; font-size: 13px; padding: 4px 0; border-bottom: 1px solid var(--border); }
+.plan-prio { font-size: 11px; font-weight: 600; border-radius: 999px; padding: 1px 8px; background: var(--border); color: var(--text); }
+.plan-prio-A { background: var(--accent-dim); color: var(--accent); }

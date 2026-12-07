@@ -15,6 +15,10 @@ vi.mock("../lib/api", () => ({
   getCyclingForecast: vi.fn(),
   getProgression: vi.fn(),
   getPowerCurve: vi.fn().mockResolvedValue({ current: {}, complete: true }),
+  getEvents: vi.fn().mockResolvedValue({ events: [], profile_goal_fallback: null }),
+  createEvent: vi.fn(),
+  deleteEvent: vi.fn(),
+  getTrainingPlan: vi.fn().mockResolvedValue({ status: "no_event", message: "", weeks: [] }),
   createGarminUploadToken: vi.fn(),
   createMcpKey: vi.fn(),
 }));
