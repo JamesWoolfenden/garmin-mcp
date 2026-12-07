@@ -11,7 +11,10 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Only superseded pull-request runs are cancelled. On main a newer push queues
+  # behind the running one: cancelling a run mid `tofu apply` leaves the state lock
+  # behind (the job-level setting on the tofu job cannot stop a workflow-level cancel).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint-and-build:
