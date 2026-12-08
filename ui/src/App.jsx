@@ -247,7 +247,7 @@ function Chat() {
   );
 }
 
-function Settings() {
+export function Settings() {
   const [kcalTarget, setKcalTarget] = useState("");
   const [nudgeTimes, setNudgeTimes] = useState("");
   const [heightCm, setHeightCm] = useState("");
@@ -257,6 +257,7 @@ function Settings() {
   const [goalName, setGoalName] = useState("");
   const [goalDate, setGoalDate] = useState("");
   const [goalDetails, setGoalDetails] = useState("");
+  const [coachNotes, setCoachNotes] = useState("");
   const [locating, setLocating] = useState(false);
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
@@ -272,6 +273,7 @@ function Settings() {
     setGoalName(p.goal_name || "");
     setGoalDate(p.goal_date || "");
     setGoalDetails(p.goal_details || "");
+    setCoachNotes(p.coach_notes || "");
     setSaved(p);
   };
 
@@ -318,6 +320,7 @@ function Settings() {
         goal_name: goalName.trim(),
         goal_date: goalDate,
         goal_details: goalDetails.trim(),
+        coach_notes: coachNotes.trim(),
       };
       const saved = await updateProfile(updates);
       applyProfile(saved);
@@ -410,6 +413,16 @@ function Settings() {
               onChange={e => setGoalDetails(e.target.value)} maxLength={500} rows={3}
               style={{display:"block",width:"100%",marginTop:"6px"}}
               placeholder="Distance, climbing, what you're aiming for" />
+          </label>
+          <label style={{fontSize:"13px",color:"var(--text)"}}>
+            Notes about me
+            <textarea className="log-input" value={coachNotes}
+              onChange={e => setCoachNotes(e.target.value)} maxLength={1000} rows={4}
+              style={{display:"block",width:"100%",marginTop:"4px"}} />
+            <span style={{display:"flex",justifyContent:"space-between",gap:"8px",fontSize:"11px",color:"var(--muted)",marginTop:"2px"}}>
+              <span>Anything your advisor should know: strengths, weaknesses, injuries, kit, what you want from the plan</span>
+              <span>{coachNotes.length} / 1000</span>
+            </span>
           </label>
           <button className="log-btn" type="submit" disabled={loading}>
             {loading ? "Saving…" : "Save"}

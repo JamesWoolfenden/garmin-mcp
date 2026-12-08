@@ -197,6 +197,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         "ALTER TABLE user_profile ADD COLUMN goal_name TEXT",
         "ALTER TABLE user_profile ADD COLUMN goal_date TEXT",
         "ALTER TABLE user_profile ADD COLUMN goal_details TEXT",
+        "ALTER TABLE user_profile ADD COLUMN coach_notes TEXT",
         # multi-day events (a supported tour); existing rows become 1-day events
         "ALTER TABLE target_events ADD COLUMN duration_days INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE target_events ADD COLUMN distance_km REAL",
@@ -629,6 +630,7 @@ DEFAULT_PROFILE = {
     "goal_name": None,
     "goal_date": None,
     "goal_details": None,
+    "coach_notes": None,
 }
 
 
@@ -651,9 +653,9 @@ def upsert_profile(user_id: str, updates: dict) -> dict:
     get_db().execute(
         "INSERT OR REPLACE INTO user_profile "
         "(user_id, kcal_target, nudge_times, timezone, height_cm, waist_cm, latitude, longitude, "
-        "goal_name, goal_date, goal_details) "
+        "goal_name, goal_date, goal_details, coach_notes) "
         "VALUES (:user_id, :kcal_target, :nudge_times, :timezone, :height_cm, :waist_cm, :latitude, :longitude, "
-        ":goal_name, :goal_date, :goal_details)",
+        ":goal_name, :goal_date, :goal_details, :coach_notes)",
         {**merged, "nudge_times": json.dumps(merged["nudge_times"])},
     )
     get_db().commit()
