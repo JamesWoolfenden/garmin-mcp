@@ -86,6 +86,31 @@ export function defaultPriority(events) {
   return (events || []).some((e) => e.priority === "A") ? "B" : "A";
 }
 
+// "Tour: 13 days, about 108 km and 5.5 h a day"
+export function tourLine(tour) {
+  if (!tour || !(tour.days >= 2)) return "";
+  const h = tour.daily_hours != null ? `${Number(Number(tour.daily_hours).toFixed(1))} h` : "";
+  const km = tour.daily_km != null ? `${Math.round(tour.daily_km)} km` : "";
+  const per = km && h ? `about ${km} and ${h} a day` : h ? `about ${h} a day` : km ? `about ${km} a day` : "";
+  return `Tour: ${tour.days} days${per ? `, ${per}` : ""}`;
+}
+
+// "13 days" for a multi-day event, else ""
+export function daysBadge(ev) {
+  const n = Number(ev?.duration_days);
+  return n >= 2 ? `${n} days` : "";
+}
+
+// Request options from the form's text fields; empty for a plain one-day event.
+export function eventExtras({ days, distance, climbing }) {
+  const out = {};
+  const d = parseInt(days, 10);
+  if (d >= 2) out.duration_days = d;
+  if (String(distance ?? "").trim() !== "" && Number(distance) > 0) out.distance_km = Number(distance);
+  if (String(climbing ?? "").trim() !== "" && Number(climbing) >= 0) out.climbing_m = Number(climbing);
+  return out;
+}
+
 export function eventErrorMessage(err) {
   const msg = err?.message || "";
   if (msg.startsWith("409")) {

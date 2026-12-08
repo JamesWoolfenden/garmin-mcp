@@ -1143,7 +1143,11 @@ def get_training_load(days: int = 42) -> dict[str, Any]:
 
 @mcp.tool()
 def get_training_plan(
-    event_name: str = "Target event", event_date: str = ""
+    event_name: str = "Target event",
+    event_date: str = "",
+    duration_days: int = 1,
+    distance_km: float | None = None,
+    climbing_m: float | None = None,
 ) -> dict[str, Any]:
     """Return a periodised training plan toward your main (A) event, plus plan versus actual.
 
@@ -1161,18 +1165,43 @@ def get_training_plan(
     counted; Zwift/indoor (virtual) elevation never is. The local server has no stored
     events, so give the event here.
 
+    For a multi-day event (a supported tour) give duration_days (the date is the start):
+    the plan then sizes a tour day from distance_km and climbing_m (or your own long rides
+    when no distance is given), grows the back-to-back block toward up to 5 days in the
+    peak weeks, and says plainly in `readiness` whether the plan's biggest block reaches
+    the tour's daily load. The 2x-volume cap is not raised to close a gap.
+
     Args:
         event_name: Name of the event, e.g. "London to Barcelona".
-        event_date: Event date, YYYY-MM-DD. Without it there is no plan.
+        event_date: Event date (the start date for a multi-day event), YYYY-MM-DD.
+            Without it there is no plan.
+        duration_days: Days the event lasts, 1 to 60 (default 1).
+        distance_km: Optional total distance, 1 to 20000 km; sizes the tour's daily load.
+        climbing_m: Optional total climbing, 0 to 200000 m; sizes the tour's daily load.
     """
     today = date.today()
     events: list[dict[str, Any]] = []
+    if not 1 <= duration_days <= 60:
+        raise ToolError("duration_days must be between 1 and 60")
+    if distance_km is not None and not 1 <= distance_km <= 20000:
+        raise ToolError("distance_km must be between 1 and 20000")
+    if climbing_m is not None and not 0 <= climbing_m <= 200000:
+        raise ToolError("climbing_m must be between 0 and 200000")
     if event_date:
         try:
             date.fromisoformat(event_date)
         except ValueError:
             raise ToolError("event_date must be YYYY-MM-DD")
-        events.append({"name": event_name[:120], "date": event_date, "priority": "A"})
+        events.append(
+            {
+                "name": event_name[:120],
+                "date": event_date,
+                "priority": "A",
+                "duration_days": duration_days,
+                "distance_km": distance_km,
+                "climbing_m": climbing_m,
+            }
+        )
     acts: list[dict] = []
     ftp = resting_hr = None
     picked = events and date.fromisoformat(event_date) >= today

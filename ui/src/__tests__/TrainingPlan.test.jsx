@@ -29,6 +29,7 @@ import { getEvents, createEvent, deleteEvent, getTrainingPlan, getCyclingForecas
 import {
   groupByPhase, currentWeekIndex, isPastWeek, barPercent, maxHours, visibleWeeks,
   statusInfo, defaultPriority, formatWeekStart, eventErrorMessage, maxEventDate, todayIso,
+  tourLine, daysBadge, eventExtras,
 } from "../lib/plan";
 
 const PHASES = ["base", "base", "build", "build", "build", "build", "build", "build", "peak", "peak", "taper"];
@@ -389,5 +390,80 @@ describe("errors, gating and unmount", () => {
     await act(async () => { resolvePlan(plan()); });
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+describe("multi-day events", () => {
+  const tourPlan = (over = {}) => plan({
+    event: { name: "Supported tour", date: "2027-05-02", priority: "A", duration_days: 13, distance_km: 1400, climbing_m: 16000 },
+    tour: { days: 13, daily_hours: 5.5, daily_km: 107.7, daily_climbing_m: 1231, source: "event" },
+    readiness: {
+      block_days: 5, block_hours_per_day: 1.5, tour_daily_hours: 5.5, ratio: 0.27, reaches_target: false,
+      note: "The plan's biggest block is 5 days of 1.5 h; the tour needs about 5.5 h a day for 13 days, so expect to arrive short of tour fitness.",
+    },
+    event_block: { start: "2027-05-02", end: "2027-05-14", days: 13 },
+    ...over,
+  });
+
+  it("helpers: tour line, days badge and request extras", () => {
+    expect(tourLine({ days: 13, daily_hours: 5.5, daily_km: 107.7 })).toBe("Tour: 13 days, about 108 km and 5.5 h a day");
+    expect(tourLine({ days: 13, daily_hours: 6, daily_km: null })).toBe("Tour: 13 days, about 6 h a day");
+    expect(tourLine(null)).toBe("");
+    expect(daysBadge({ duration_days: 13 })).toBe("13 days");
+    expect(daysBadge({ duration_days: 1 })).toBe("");
+    expect(daysBadge({})).toBe("");
+    expect(eventExtras({ days: "1", distance: "", climbing: "" })).toEqual({});
+    expect(eventExtras({ days: "13", distance: "1400", climbing: "16000" })).toEqual({ duration_days: 13, distance_km: 1400, climbing_m: 16000 });
+    expect(eventExtras({ days: "3", distance: "", climbing: "0" })).toEqual({ duration_days: 3, climbing_m: 0 });
+  });
+
+  it("shows the tour line, the readiness note as text and a final tour row", async () => {
+    getTrainingPlan.mockResolvedValue(tourPlan({ weeks: makeWeeks(8) }));
+    render(<TrainingPlan />);
+    expect(await screen.findByTestId("plan-tour")).toHaveTextContent("Tour: 13 days, about 108 km and 5.5 h a day");
+    expect(screen.getByTestId("plan-readiness")).toHaveTextContent(/short of tour fitness/);
+    const row = screen.getByTestId("plan-tour-row");
+    expect(row).toHaveTextContent("Tour: 2 May to 14 May (13 days)");
+  });
+
+  it("has no tour line, readiness or tour row for a single-day event", async () => {
+    render(<TrainingPlan />);
+    await screen.findByTestId("plan-event");
+    expect(screen.queryByTestId("plan-tour")).toBeNull();
+    expect(screen.queryByTestId("plan-readiness")).toBeNull();
+    expect(screen.queryByTestId("plan-tour-row")).toBeNull();
+  });
+
+  it("lists a days badge on multi-day events only", async () => {
+    getEvents.mockResolvedValue(eventsResp({
+      events: [
+        { id: "e1", name: "London to Barcelona", date: "2027-05-02", priority: "A", duration_days: 13 },
+        { id: "e2", name: "Local sportive", date: "2027-01-24", priority: "B", duration_days: 1 },
+      ],
+    }));
+    render(<TrainingPlan />);
+    const list = await screen.findByRole("list", { name: "Target events" });
+    expect(within(list).getByText("13 days")).toBeInTheDocument();
+    expect(within(list).queryByText("1 days")).toBeNull();
+  });
+
+  it("sends days, distance and climbing when given", async () => {
+    getEvents.mockResolvedValue(eventsResp({ events: [] }));
+    createEvent.mockResolvedValue({ id: "n1" });
+    render(<TrainingPlan />);
+    await userEvent.type(await screen.findByLabelText("Event name"), "Tour");
+    await userEvent.type(screen.getByLabelText("Event date"), "2027-05-02");
+    const days = screen.getByLabelText("Days");
+    expect(days).toHaveValue(1);
+    expect(days).toHaveAttribute("min", "1");
+    expect(days).toHaveAttribute("max", "60");
+    await userEvent.clear(days);
+    await userEvent.type(days, "13");
+    await userEvent.type(screen.getByLabelText("Distance km"), "1400");
+    await userEvent.type(screen.getByLabelText("Climbing m"), "16000");
+    await userEvent.click(screen.getByRole("button", { name: "Add event" }));
+    await waitFor(() => expect(createEvent).toHaveBeenCalledWith(
+      "Tour", "2027-05-02", "A", { duration_days: 13, distance_km: 1400, climbing_m: 16000 },
+    ));
   });
 });

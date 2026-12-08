@@ -1875,6 +1875,11 @@ class EventCreate(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
     priority: Literal["A", "B", "C"]
+    # A multi-day event (a supported tour): `date` is its start. distance_km and
+    # climbing_m only size the tour's daily load in the plan.
+    duration_days: int = Field(default=1, ge=1, le=60, strict=True)
+    distance_km: float | None = Field(default=None, ge=1, le=20000)
+    climbing_m: float | None = Field(default=None, ge=0, le=200000)
 
     @field_validator("name")
     @classmethod
@@ -1894,7 +1899,9 @@ class EventCreate(BaseModel):
 @app.get("/events")
 def list_events(uid: str = Depends(current_user)) -> dict:
     """The user's target events. Priority A is the one main event the plan is built
-    toward; B and C are lesser events inside the plan. When no A event is stored but
+    toward; B and C are lesser events inside the plan. Each has duration_days (1 for a
+    single day; more for a supported tour starting on `date`) and optional distance_km
+    and climbing_m. When no A event is stored but
     the profile has a goal (goal_name + goal_date), that goal is reported as
     `profile_goal_fallback` and is used as the A event."""
     stored = list_target_events(uid)
@@ -1911,7 +1918,9 @@ def list_events(uid: str = Depends(current_user)) -> dict:
 
 @app.post("/events", status_code=201)
 def create_event(body: EventCreate, uid: str = Depends(current_user)) -> dict:
-    """Add a target event. Rules: the date is today or later (and within 5 years),
+    """Add a target event, optionally a multi-day one (duration_days 1-60 from the
+    start `date`, optional distance_km 1-20000 and climbing_m 0-200000 to size the
+    tour's daily load). Rules: the date is today or later (and within 5 years),
     at most 10 events per user, and only one A event at a time: a second A is
     rejected with 409 (delete or re-prioritise the existing A first); it is not
     silently demoted."""
@@ -1927,6 +1936,9 @@ def create_event(body: EventCreate, uid: str = Depends(current_user)) -> dict:
         "name": body.name,
         "date": body.date,
         "priority": body.priority,
+        "duration_days": body.duration_days,
+        "distance_km": body.distance_km,
+        "climbing_m": body.climbing_m,
         "created_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
     }
     result = insert_target_event(entry, MAX_TARGET_EVENTS)
@@ -2513,7 +2525,9 @@ try:
         """Periodised plan (base, build, peak, taper) toward your A target event, with
         weekly hours, load, long-ride and back-to-back long-day targets, plus the plan
         against what you actually rode and whether to adjust (form low or weeks
-        missed). Uses your A event, else your profile goal. Generic advice, not
+        missed). For a multi-day event (a tour) it adds the tour's daily hours, longer
+        back-to-back blocks and a plain readiness note. Uses your A event, else your
+        profile goal. Generic advice, not
         coaching: see the assumptions in the result. Only outdoor climbing counts."""
         import garmin_core as gm
 
@@ -2745,7 +2759,9 @@ _GARMIN_TOOLS = [
             "weekly hours, load, long-ride and back-to-back long-day targets, plus this "
             "week so far against target (on_track, behind or ahead, days left), the "
             "recent weeks against plan, and whether the plan was adjusted because form "
-            "is low or weeks were missed. Generic advice, not coaching: state the "
+            "is low or weeks were missed. For a multi-day event (a tour) it also gives the "
+            "tour's daily hours, longer back-to-back blocks and a readiness note saying "
+            "whether the plan's biggest block reaches the tour's daily load. Generic advice, not coaching: state the "
             "assumptions briefly when giving a plan. Use for \"what should I be doing "
             "this week\", \"am I on track for the tour\" and \"how long until I peak\"."
         ),

@@ -197,6 +197,10 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         "ALTER TABLE user_profile ADD COLUMN goal_name TEXT",
         "ALTER TABLE user_profile ADD COLUMN goal_date TEXT",
         "ALTER TABLE user_profile ADD COLUMN goal_details TEXT",
+        # multi-day events (a supported tour); existing rows become 1-day events
+        "ALTER TABLE target_events ADD COLUMN duration_days INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE target_events ADD COLUMN distance_km REAL",
+        "ALTER TABLE target_events ADD COLUMN climbing_m REAL",
     ]:
         try:
             conn.execute(migration)
@@ -561,7 +565,8 @@ def list_target_events(user_id: str) -> list[dict]:
     rows = (
         get_db()
         .execute(
-            "SELECT id, name, date, priority, created_at FROM target_events "
+            "SELECT id, name, date, priority, duration_days, distance_km, climbing_m, "
+            "created_at FROM target_events "
             "WHERE user_id=? ORDER BY date, created_at",
             (user_id,),
         )
@@ -576,11 +581,19 @@ def insert_target_event(entry: dict, max_events: int) -> str:
     conn = get_db()
     try:
         cur = conn.execute(
-            "INSERT INTO target_events (id, user_id, name, date, priority, created_at) "
-            "SELECT :id, :user_id, :name, :date, :priority, :created_at "
+            "INSERT INTO target_events (id, user_id, name, date, priority, "
+            "duration_days, distance_km, climbing_m, created_at) "
+            "SELECT :id, :user_id, :name, :date, :priority, "
+            ":duration_days, :distance_km, :climbing_m, :created_at "
             "WHERE (SELECT COUNT(*) FROM target_events WHERE user_id = :user_id) "
             "< :max_events",
-            {**entry, "max_events": max_events},
+            {
+                "duration_days": 1,
+                "distance_km": None,
+                "climbing_m": None,
+                **entry,
+                "max_events": max_events,
+            },
         )
         conn.commit()
     except sqlite3.IntegrityError:

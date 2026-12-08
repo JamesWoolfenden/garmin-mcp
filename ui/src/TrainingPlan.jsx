@@ -4,7 +4,7 @@ import { getEvents, createEvent, deleteEvent, getTrainingPlan } from "./lib/api"
 import {
   PLAN_DEFAULT_WEEKS, groupByPhase, currentWeekIndex, isPastWeek, barPercent, maxHours,
   visibleWeeks, statusInfo, phaseLabel, defaultPriority, eventErrorMessage,
-  formatWeekStart, todayIso, maxEventDate,
+  formatWeekStart, todayIso, maxEventDate, tourLine, daysBadge, eventExtras,
 } from "./lib/plan";
 
 const muted = { fontSize: "12px", color: "var(--muted)" };
@@ -28,6 +28,15 @@ function PlanSummary({ plan, weeks, curIdx }) {
         <p data-testid="plan-event" style={{ fontSize: "13px", marginBottom: "6px" }}>
           <strong>{ev.name}</strong>, {shortDate(ev.date)} {String(ev.date).slice(0, 4)}
           {ref?.weeks_to_event != null && <> · {ref.weeks_to_event} {ref.weeks_to_event === 1 ? "week" : "weeks"} to go</>}
+        </p>
+      )}
+      {plan.tour && (
+        <p data-testid="plan-tour" style={{ fontSize: "13px", marginBottom: "6px" }}>{tourLine(plan.tour)}</p>
+      )}
+      {plan.readiness?.note && (
+        <p data-testid="plan-readiness" role="status" className="plan-adjust">
+          <strong>{plan.readiness.reaches_target ? "Tour readiness: on target." : "Tour readiness: short of target."}</strong>{" "}
+          {plan.readiness.note}
         </p>
       )}
       {plan.event_source === "profile_goal" && (
@@ -81,7 +90,7 @@ function ThisWeek({ week, progress }) {
   );
 }
 
-function WeeksTable({ weeks, curIdx }) {
+function WeeksTable({ weeks, curIdx, eventBlock }) {
   const [showAll, setShowAll] = useState(false);
   const today = todayIso();
   const shown = visibleWeeks(weeks, showAll);
@@ -141,6 +150,13 @@ function WeeksTable({ weeks, curIdx }) {
                 })}
               </React.Fragment>
             ))}
+            {eventBlock && shown.length === weeks.length && (
+              <tr data-testid="plan-tour-row" className="plan-row plan-phase-event">
+                <th scope="row" colSpan={6}>
+                  Tour: {shortDate(eventBlock.start)} to {shortDate(eventBlock.end)} ({eventBlock.days} days)
+                </th>
+              </tr>
+            )}
           </tbody>
         </table>
       </div>
@@ -211,6 +227,9 @@ function EventsEditor({ eventsData, eventsError, onChanged }) {
   const [name, setName] = useState("");
   const [date, setDate] = useState("");
   const [priorityPick, setPriorityPick] = useState(null);
+  const [days, setDays] = useState("1");
+  const [distance, setDistance] = useState("");
+  const [climbing, setClimbing] = useState("");
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [confirmId, setConfirmId] = useState(null);
@@ -223,9 +242,11 @@ function EventsEditor({ eventsData, eventsError, onChanged }) {
     setError(null);
     setBusy(true);
     try {
-      await createEvent(name.trim(), date, priority);
+      const extras = eventExtras({ days, distance, climbing });
+      if (Object.keys(extras).length) await createEvent(name.trim(), date, priority, extras);
+      else await createEvent(name.trim(), date, priority);
       if (!mounted.current) return;
-      setName(""); setDate(""); setPriorityPick(null);
+      setName(""); setDate(""); setPriorityPick(null); setDays("1"); setDistance(""); setClimbing("");
       onChanged();
     } catch (err) {
       if (mounted.current) setError(eventErrorMessage(err));
@@ -261,7 +282,8 @@ function EventsEditor({ eventsData, eventsError, onChanged }) {
           {events.map((ev) => (
             <li key={ev.id}>
               <span className={`plan-prio plan-prio-${ev.priority}`}>{ev.priority}</span>
-              <span style={{ flex: 1 }}>{ev.name} <span style={muted}>{shortDate(ev.date)} {String(ev.date).slice(0, 4)}</span></span>
+              <span style={{ flex: 1 }}>{ev.name} <span style={muted}>{shortDate(ev.date)} {String(ev.date).slice(0, 4)}</span>
+                {daysBadge(ev) && <> <span className="dup-badge">{daysBadge(ev)}</span></>}</span>
               {confirmId === ev.id ? (
                 <span style={{ fontSize: "13px" }}>
                   Delete?{" "}
@@ -297,6 +319,18 @@ function EventsEditor({ eventsData, eventsError, onChanged }) {
             <option value="B">B</option>
             <option value="C">C</option>
           </select>
+        </label>
+        <label style={{ ...muted, display: "flex", flexDirection: "column", gap: "2px", width: "70px" }}>
+          Days
+          <input type="number" value={days} min={1} max={60} step={1} onChange={(e) => setDays(e.target.value)} style={field} />
+        </label>
+        <label style={{ ...muted, display: "flex", flexDirection: "column", gap: "2px", width: "100px" }}>
+          Distance km
+          <input type="number" value={distance} min={1} max={20000} placeholder="optional" onChange={(e) => setDistance(e.target.value)} style={field} />
+        </label>
+        <label style={{ ...muted, display: "flex", flexDirection: "column", gap: "2px", width: "100px" }}>
+          Climbing m
+          <input type="number" value={climbing} min={0} max={200000} placeholder="optional" onChange={(e) => setClimbing(e.target.value)} style={field} />
         </label>
         <button type="submit" className="push-btn active" disabled={busy || !name.trim() || !date}>Add event</button>
       </form>
@@ -351,7 +385,7 @@ export function TrainingPlan() {
             <>
               <AdjustBanner progress={plan.progress} />
               <ThisWeek week={curIdx >= 0 ? weeks[curIdx] : null} progress={plan.progress} />
-              {weeks.length > 0 && <WeeksTable weeks={weeks} curIdx={curIdx} />}
+              {weeks.length > 0 && <WeeksTable weeks={weeks} curIdx={curIdx} eventBlock={plan.event_block} />}
               <RecentWeeks progress={plan.progress} />
             </>
           )}

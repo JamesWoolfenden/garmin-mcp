@@ -1418,6 +1418,14 @@ PLAN_B2B_BUILD_DAYS = 2  # ... as 2 days,
 PLAN_B2B_PEAK_DAYS = 3  # and every non-recovery peak week as 3 days
 PLAN_B2B_SHARE = 0.75  # the block holds at most this share of the week's hours
 PLAN_B2B_MIN_WEEK_H = 4.0
+# Multi-day events (a supported tour). Assumptions, not measurements: a loaded touring
+# pace and extra time for climbing, used only to size the tour's daily hours.
+PLAN_TOUR_SPEED_KMH = 20.0
+PLAN_TOUR_CLIMB_H_PER_1000M = 0.5  # extra hours per 1000 m climbed
+PLAN_TOUR_MAX_DAILY_H = 9.0  # a sane ceiling on the target hours per tour day
+PLAN_TOUR_MAX_DAYS = 60
+PLAN_B2B_TOUR_MAX_DAYS = 5  # the biggest training block never exceeds this many days
+PLAN_TOUR_READY_RATIO = 0.8  # block day hours / tour day hours to count as ready
 PLAN_BASELINE_WEEKS = 4
 PLAN_MIN_ACTIVE_BASELINE_WEEKS = 2
 PLAN_DEFAULT_BASELINE_HOURS = 3.0  # conservative start when there is no history
@@ -1503,6 +1511,10 @@ def _week_actuals(
         "outdoor_climbing_m": _weekly_ride_summary(week_start, in_week)[
             "elevation_outdoor_m"
         ],
+        "longest_ride_hours": round(
+            max((_seconds(a.get("duration")) for a in load_acts), default=0.0) / 3600,
+            2,
+        ),
         "active": bool(load_acts),
         # indoor rides with no power: their load is an HR-based estimate
         "hr_only_indoor_rides": sum(
@@ -1563,6 +1575,12 @@ def plan_baseline(weeks: list[dict]) -> dict[str, Any]:
         "hours_per_week": round(hours, 1),
         "load_per_week": round(hours * load_per_hour),
         "load_per_hour": round(load_per_hour, 1),
+        "long_ride_hours": round(
+            max((w.get("longest_ride_hours", 0.0) for w in weeks), default=0.0)
+            if source == "actual"
+            else 0.0,
+            1,
+        ),
         "notes": notes,
     }
 
@@ -1572,6 +1590,55 @@ def _normalise_baseline(baseline: dict | None) -> dict[str, Any]:
     if b.get("hours_per_week") and b.get("load_per_hour"):
         return b
     return plan_baseline([])
+
+
+def _event_span(event: dict) -> tuple[int, float | None, float | None]:
+    """(duration_days 1..PLAN_TOUR_MAX_DAYS, distance_km, climbing_m) from an event
+    dict; anything invalid counts as 1 day / not given."""
+
+    def num(key: str, lo: float) -> float | None:
+        v = event.get(key)
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return float(v) if v == v and v >= lo and v != float("inf") else None
+
+    raw = event.get("duration_days")
+    days = 1
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw == raw:
+        if raw != float("inf"):
+            days = int(min(max(raw, 1), PLAN_TOUR_MAX_DAYS))
+    return days, num("distance_km", 1.0), num("climbing_m", 0.0)
+
+
+def _tour_load(
+    days: int, dist: float | None, climb: float | None, base: dict
+) -> dict[str, Any]:
+    """Daily load of a multi-day event: from the event's distance and climbing at an
+    assumed touring speed, else from the rider's own recent long rides."""
+    capped = False
+    if dist:
+        total_h = dist / PLAN_TOUR_SPEED_KMH + (climb or 0.0) / 1000 * (
+            PLAN_TOUR_CLIMB_H_PER_1000M
+        )
+        daily_h = total_h / days
+        source = "event"
+    else:
+        long_h = base.get("long_ride_hours") or min(
+            PLAN_LONG_RIDE_MAX_H, base["hours_per_week"] * PLAN_LONG_RIDE_SHARE
+        )
+        daily_h = float(long_h)
+        source = "baseline"
+    if daily_h > PLAN_TOUR_MAX_DAILY_H:
+        daily_h = PLAN_TOUR_MAX_DAILY_H
+        capped = True
+    return {
+        "days": days,
+        "daily_hours": round(daily_h, 1),
+        "daily_km": round(dist / days, 1) if dist else None,
+        "daily_climbing_m": round(climb / days) if dist and climb else None,
+        "source": source,
+        "capped": capped,
+    }
 
 
 def _pick_a_event(events: list[dict], today: date):
@@ -1624,6 +1691,11 @@ def build_training_plan(
         "date": event_date.isoformat(),
         "priority": "A",
     }
+    ev_days, ev_dist, ev_climb = _event_span(event)
+    out["event"]["duration_days"] = ev_days
+    if ev_days >= 2:
+        out["event"]["distance_km"] = ev_dist
+        out["event"]["climbing_m"] = ev_climb
     if event_date < today:
         out.update(
             status="event_passed",
@@ -1645,6 +1717,8 @@ def build_training_plan(
         min(base["hours_per_week"] * PLAN_PEAK_MULTIPLE, PLAN_ABS_MAX_HOURS),
     )
     lph = base["load_per_hour"]
+    tour_load = _tour_load(ev_days, ev_dist, ev_climb, base) if ev_days >= 2 else None
+    block_target = min(ev_days, PLAN_B2B_TOUR_MAX_DAYS)
 
     # B/C events that fall inside the plan before the A event
     inside: dict[int, list[tuple[str, str]]] = {}
@@ -1724,17 +1798,23 @@ def build_training_plan(
             days = 0
             if phase == "peak":
                 days = PLAN_B2B_PEAK_DAYS
+                if tour_load:  # the block grows through the peak toward the tour
+                    step = PLAN_TAPER_WEEKS + PLAN_PEAK_WEEKS - 1 - k
+                    days = max(
+                        PLAN_B2B_BUILD_DAYS,
+                        min(block_target, PLAN_B2B_PEAK_DAYS + step),
+                    )
             elif phase == "build" and k < (
                 PLAN_TAPER_WEEKS + PLAN_PEAK_WEEKS + PLAN_B2B_BUILD_WEEKS
             ):
                 days = PLAN_B2B_BUILD_DAYS
             if days:
-                b2b = {
-                    "days": days,
-                    "hours_per_day": round(
-                        min(long_h, hours * PLAN_B2B_SHARE / days), 1
-                    ),
-                }
+                per_day = min(long_h, hours * PLAN_B2B_SHARE / days)
+                if tour_load and phase == "peak":
+                    per_day = min(
+                        tour_load["daily_hours"], hours * PLAN_B2B_SHARE / days
+                    )
+                b2b = {"days": days, "hours_per_day": round(per_day, 1)}
         hours = max(0.0, hours)
         week = {
             "week_start": week_start.isoformat(),
@@ -1765,6 +1845,8 @@ def build_training_plan(
             "gentler ramp and no recovery week. Expect a modest plan."
         )
     out["notes"].extend(base["notes"])
+    if tour_load:
+        _add_tour(out, tour_load, event_date, ev_days)
     peak_week = max(
         out["weeks"], key=lambda w: (w["target_load"], -w["weeks_to_event"])
     )
@@ -1789,6 +1871,63 @@ def build_training_plan(
         f"(load {peak_week['target_load']}) from a {base['hours_per_week']} h baseline."
     )
     return out
+
+
+def _add_tour(
+    out: dict[str, Any], tour: dict[str, Any], start: date, days: int
+) -> None:
+    """tour, readiness and event_block for a multi-day event, plus the notes. The
+    2x-baseline cap is never raised to close a gap: the gap is reported instead."""
+    out["tour"] = tour
+    out["event_block"] = {
+        "start": start.isoformat(),
+        "end": (start + timedelta(days=days - 1)).isoformat(),
+        "days": days,
+    }
+    out["assumptions"].append(
+        f"Tour days are sized at about {PLAN_TOUR_SPEED_KMH:g} km/h plus "
+        f"{PLAN_TOUR_CLIMB_H_PER_1000M:g} h per 1000 m climbed (capped at "
+        f"{PLAN_TOUR_MAX_DAILY_H:g} h a day); a rough guide, not a measurement."
+    )
+    blocks = [w["back_to_back"] for w in out["weeks"] if w["back_to_back"]]
+    best = max(blocks, key=lambda b: (b["days"], b["hours_per_day"]), default=None)
+    block_h = best["hours_per_day"] if best else 0.0
+    block_d = best["days"] if best else 0
+    need = tour["daily_hours"]
+    ratio = round(block_h / need, 2) if need else 0.0
+    reaches = bool(best) and ratio >= PLAN_TOUR_READY_RATIO
+    if reaches:
+        note = (
+            f"The plan's biggest block is {block_d} days of {block_h:g} h; the tour "
+            f"needs about {need:g} h a day for {days} days, so the plan reaches the "
+            "daily load, though the tour is longer than any block."
+        )
+    elif best:
+        note = (
+            f"The plan's biggest block is {block_d} days of {block_h:g} h; the tour "
+            f"needs about {need:g} h a day for {days} days, so expect to arrive short "
+            "of tour fitness unless you can start from a higher baseline. The "
+            f"{PLAN_PEAK_MULTIPLE:g}x-baseline cap is not raised to close the gap."
+        )
+    else:
+        note = (
+            "The plan has no back-to-back block (too few weeks to build one); the "
+            f"tour needs about {need:g} h a day for {days} days, so expect to arrive "
+            "short of tour fitness."
+        )
+    out["readiness"] = {
+        "block_days": block_d,
+        "block_hours_per_day": block_h,
+        "tour_daily_hours": need,
+        "ratio": ratio,
+        "reaches_target": reaches,
+        "note": note,
+    }
+    out["notes"].insert(0, note)
+    if tour["capped"]:
+        out["notes"].append(
+            f"The tour's daily hours were capped at {PLAN_TOUR_MAX_DAILY_H:g} h."
+        )
 
 
 def plan_week_status(

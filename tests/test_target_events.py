@@ -47,7 +47,10 @@ def test_create_list_delete_roundtrip(api):
     r = add(api)
     assert r.status_code == 201
     ev = r.json()
-    assert set(ev) == {"id", "name", "date", "priority", "created_at"}
+    assert set(ev) == {
+        "id", "name", "date", "priority", "created_at",
+        "duration_days", "distance_km", "climbing_m",
+    }
     assert "user_id" not in ev
     listed = api.get("/events").json()
     assert [e["id"] for e in listed["events"]] == [ev["id"]]
@@ -236,7 +239,9 @@ def test_route_returns_the_plan_for_the_a_event(plan_api):
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok" and body["event_source"] == "events"
-    assert body["event"] == {"name": "London to Barcelona", "date": "2027-05-02", "priority": "A"}
+    assert body["event"] == {
+        "name": "London to Barcelona", "date": "2027-05-02", "priority": "A", "duration_days": 1,
+    }
     assert len(body["weeks"]) == 21 and body["weeks"][0]["week_start"] == "2026-12-07"
     assert body["baseline"]["source"] == "actual"
     assert body["progress"]["current_week"]["days_left"] == 6
