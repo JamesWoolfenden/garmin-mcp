@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within, act } from "@testing-library/react";
+import { render, screen, waitFor, within, act, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
@@ -167,6 +167,23 @@ describe("TrainingPlan summary", () => {
     render(<TrainingPlan />);
     expect(await screen.findByText(/Using the goal from your settings; add an A event below to replace it/)).toBeInTheDocument();
     expect(screen.getByText(/from your settings/i, { selector: "[data-testid='fallback-goal'] *" })).toBeInTheDocument();
+  });
+
+  it("copies the settings goal into the form as an A event", async () => {
+    getEvents.mockResolvedValue(eventsResp({
+      events: [],
+      profile_goal_fallback: { name: "London to Barcelona", date: "2027-05-02", priority: "A", source: "profile_goal" },
+    }));
+    render(<TrainingPlan />);
+    fireEvent.click(await screen.findByRole("button", { name: "Use as an A event" }));
+    expect(screen.getByLabelText("Event name")).toHaveValue("London to Barcelona");
+    expect(screen.getByLabelText("Event date")).toHaveValue("2027-05-02");
+    expect(screen.getByLabelText("Priority")).toHaveValue("A");
+    fireEvent.change(screen.getByLabelText("Days"), { target: { value: "13" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add event" }));
+    await waitFor(() => expect(createEvent).toHaveBeenCalledWith(
+      "London to Barcelona", "2027-05-02", "A", expect.objectContaining({ duration_days: 13 }),
+    ));
   });
 });
 

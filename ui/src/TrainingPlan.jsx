@@ -300,7 +300,20 @@ function EventsEditor({ eventsData, eventsError, onChanged }) {
       {fallback && (
         <p data-testid="fallback-goal" style={{ ...muted, margin: "6px 0" }}>
           <span className="plan-prio plan-prio-A">A</span> {fallback.name}, {shortDate(fallback.date)} {String(fallback.date).slice(0, 4)}
-          <span> (from your settings, read-only). Add an A event to replace it.</span>
+          <span> (from your settings; it has no length, distance or climbing, so it can't be edited here). </span>
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => {
+              setName(fallback.name || "");
+              setDate(String(fallback.date || "").slice(0, 10));
+              setPriorityPick("A");
+              setError(null);
+            }}
+          >
+            Use as an A event
+          </button>
+          <span> to add days, distance and climbing.</span>
         </p>
       )}
       <form onSubmit={add} style={{ display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "flex-end", marginTop: "8px" }}>
